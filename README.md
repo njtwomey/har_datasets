@@ -218,6 +218,9 @@ lodo = hd.fit_evaluate(pool.model_copy(update={"classes": "common"})().labelled(
 * Each member's windows are fingerprinted and cached on their own, so adding a dataset only processes that one.
 * `Window(keep_unlabelled=True)` keeps unlabelled windows (label `""`), useful for unsupervised pre-training;
   `windows.labelled()` drops them again.
+* Harmonising covers units, sampling rates, sites and labels, but not sensor orientation. Wrist axes differ
+  between datasets, and in `notebooks/09_pooled_data.ipynb` neither pre-training on the pool nor training on
+  other datasets (`lodo`) does well.
 
 ## Caching
 
@@ -296,7 +299,8 @@ c = hd.fit_evaluate(windows, LogisticRegression(), features=sc.with_columns(*com
   extractor, without labels, on other windows in the same layout, minus fold *k*'s test subjects. Typically `P`
   is a pool of many datasets, unlabelled windows included (see [Pooling datasets](#pooling-datasets)).
 * `notebooks/06_learned_features.ipynb` walks through both extractors on `uci_har`;
-  `notebooks/09_pooled_data.ipynb` pre-trains them on a pool.
+  `notebooks/09_pooled_data.ipynb` pre-trains them on a pool. For `mhealth` that does not help, probably
+  because wrist orientation differs between datasets.
 
 ## Models: bring your own, and tune them
 
@@ -386,7 +390,9 @@ r = hd.fit_evaluate(windows, crf, features="hand_crafted", strategy=folds)
 * They are ordinary scikit-learn classifiers whose `fit` / `predict` also take `sequences=`
   (`windows.sequences`: each window's recording and start time). `fit_evaluate` passes it to any model whose
   `fit` accepts it, so folds, caching and comparisons work unchanged.
-* `notebooks/07_sequence_models.ipynb` compares them on a free-living dataset.
+* `notebooks/07_sequence_models.ipynb` compares them on a scripted dataset (`mhealth`) and a free-living one
+  (`harth`). On `harth`, plain HMM smoothing beats the learned CRF, which over-smooths short activities, so
+  compare against `second="hmm"`.
 
 ## Evaluation and results
 
