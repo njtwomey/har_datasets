@@ -1,2 +1,0 @@
-class ModalityNotPresentError(KeyError):
-    pass

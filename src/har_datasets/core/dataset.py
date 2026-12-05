@@ -1,0 +1,346 @@
+"""In-memory representation of a HAR dataset: a set of uniformly sampled recording sessions."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+from numpy.typing import NDArray
+
+from har_datasets.core.info import ChannelSpec, DatasetInfo
+from har_datasets.core.vocabulary import activity_group
+
+if TYPE_CHECKING:
+    from har_datasets.core.windows import Windows
+
+FORMAT_VERSION = 1
+UNLABELLED = -1
+
+
+@dataclass(frozen=True, eq=False)
+class Session:
+    """A contiguous, uniformly sampled recording from one subject.
+
+    ``data`` is ``(n_samples, n_channels)`` float32; ``labels`` is ``(n_samples,)`` int16 codes into the
+    owning dataset's ``classes`` with ``-1`` for unlabelled samples.
+    """
+
+    subject: str
+    data: np.ndarray
+    labels: np.ndarray
+    #: free-form string attributes, e.g. {"trial": "3", "scenario": "ideal"}
+    meta: Mapping[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.data.ndim != 2:
+            raise ValueError(f"Session data must be 2D, got {self.data.shape}")
+        if self.labels.shape != (self.data.shape[0],):
+            raise ValueError(f"labels {self.labels.shape} do not match data {self.data.shape}")
+
+    def __len__(self) -> int:
+        return int(self.data.shape[0])
+
+
+@dataclass(frozen=True, eq=False)
+class HARDataset:
+    """A collection of sessions sharing a sampling rate, channel layout and label space.
+
+    All transformations return new datasets; nothing is modified in place.
+    """
+
+    name: str
+    fs: float
+    channels: tuple[ChannelSpec, ...]
+    classes: tuple[str, ...]
+    sessions: tuple[Session, ...]
+    splits: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    info: DatasetInfo | None = None
+    #: provenance hash (see :mod:`har_datasets.core.cache`); not copied by ``dataclasses.replace``, so any
+    #: transformation that is not a declarative step yields an un-fingerprinted (never cached) dataset
+    fingerprint: str | None = field(default=None, init=False, compare=False, repr=False)
+
+    def with_fingerprint(self, fingerprint: str | None) -> HARDataset:
+        """A shallow copy carrying ``fingerprint`` (arrays are shared, not copied)."""
+        out = replace(self)
+        object.__setattr__(out, "fingerprint", fingerprint)
+        return out
+
+    # ---------------------------------------------------------------- introspection
+
+    @property
+    def channel_names(self) -> tuple[str, ...]:
+        """Names of all channels, in storage order."""
+        return tuple(c.name for c in self.channels)
+
+    @property
+    def subjects(self) -> list[str]:
+        """Distinct subject ids in natural order."""
+        return sorted({s.subject for s in self.sessions}, key=_natural_key)
+
+    @property
+    def n_samples(self) -> int:
+        """Total number of samples over all sessions."""
+        return sum(len(s) for s in self.sessions)
+
+    @property
+    def duration_hours(self) -> float:
+        """Total recording time in hours."""
+        return self.n_samples / self.fs / 3600
+
+    def __len__(self) -> int:
+        return len(self.sessions)
+
+    def __repr__(self) -> str:
+        return (
+            f"HARDataset({self.name!r}, fs={self.fs:g}Hz, subjects={len(self.subjects)}, "
+            f"sessions={len(self.sessions)}, channels={len(self.channels)}, classes={len(self.classes)}, "
+            f"hours={self.duration_hours:.2f})"
+        )
+
+    def class_durations(self) -> pd.Series:
+        """Labelled time per class, in seconds."""
+        counts = np.zeros(len(self.classes) + 1, dtype=np.int64)
+        for s in self.sessions:
+            counts += np.bincount(s.labels.astype(np.int64) + 1, minlength=len(self.classes) + 1)
+        idx = ["<unlabelled>", *self.classes]
+        return pd.Series(counts / self.fs, index=idx, name="seconds")
+
+    def summary(self) -> pd.DataFrame:
+        """Seconds of data per subject and class."""
+        rows: dict[str, NDArray[np.int64]] = {}
+        for s in self.sessions:
+            c = np.bincount(s.labels.astype(np.int64) + 1, minlength=len(self.classes) + 1)
+            rows[s.subject] = rows.get(s.subject, 0) + c
+        df = pd.DataFrame.from_dict(rows, orient="index", columns=["<unlabelled>", *self.classes]) / self.fs
+        return df.loc[sorted(df.index, key=_natural_key)]
+
+    # ---------------------------------------------------------------- transformations
+
+    def select(
+        self,
+        channels: Iterable[str] | None = None,
+        *,
+        placements: Iterable[str] | None = None,
+        sites: Iterable[str] | None = None,
+        modalities: Iterable[str] | None = None,
+        axes: Iterable[str] | None = None,
+    ) -> HARDataset:
+        """Keep a subset of channels, by explicit name and/or placement / site / modality / axis."""
+        keep = list(range(len(self.channels)))
+        if channels is not None:
+            channels = list(channels)
+            missing = sorted(set(channels) - set(self.channel_names))
+            if missing:
+                raise KeyError(f"Unknown channels {missing}")
+            keep = [self.channel_names.index(c) for c in channels]
+        for attr, values in (("placement", placements), ("site", sites), ("modality", modalities), ("axis", axes)):
+            if values is not None:
+                wanted = {values} if isinstance(values, str) else set(values)
+                keep = [i for i in keep if getattr(self.channels[i], attr) in wanted]
+        if not keep:
+            raise ValueError(f"Selection matched no channels of {self.name} (available: {self.channel_names})")
+        sessions = tuple(replace(s, data=np.ascontiguousarray(s.data[:, keep])) for s in self.sessions)
+        return replace(self, channels=tuple(self.channels[i] for i in keep), sessions=sessions)
+
+    def filter(
+        self,
+        subjects: Iterable[str] | None = None,
+        classes: Iterable[str] | None = None,
+        where: Mapping[str, str | Iterable[str]] | Callable[[Session], bool] | None = None,
+    ) -> HARDataset:
+        """Subset the dataset.
+
+        * ``subjects``: keep sessions from these subjects.
+        * ``classes``: mark samples of other classes as unlabelled.
+        * ``where``: keep sessions whose ``meta`` matches (e.g. ``{"scenario": "ideal"}``) or a predicate.
+        """
+        ds = self
+        if where is not None:
+            if callable(where):
+                pred = where
+            else:
+                allowed = {k: {v} if isinstance(v, str) else set(v) for k, v in where.items()}
+                pred = lambda s: all(s.meta.get(k) in v for k, v in allowed.items())  # noqa: E731
+            ds = replace(ds, sessions=tuple(s for s in ds.sessions if pred(s)))
+        if subjects is not None:
+            subjects = {str(s) for s in subjects}
+            ds = replace(ds, sessions=tuple(s for s in ds.sessions if s.subject in subjects))
+        if classes is not None:
+            classes = set(classes)
+            unknown = classes - set(ds.classes)
+            if unknown:
+                raise KeyError(f"Unknown classes {sorted(unknown)}")
+            ds = ds.relabel({c: (c if c in classes else None) for c in ds.classes})
+        return ds
+
+    def relabel(self, mapping: Mapping[str, str | None] | Callable[[str], str | None] | str) -> HARDataset:
+        """Map classes to new classes (``None`` -> unlabelled).
+
+        ``mapping`` may be a dict (classes missing from it are kept), a callable, or ``"coarse"`` to map
+        every canonical activity to its coarse group (see :mod:`har_datasets.core.vocabulary`).
+        """
+        if isinstance(mapping, str):
+            if mapping != "coarse":
+                raise ValueError(f"Unknown relabel scheme {mapping!r}; use 'coarse', a mapping or a callable")
+            fn: Callable[[str], str | None] = activity_group
+        elif callable(mapping):
+            fn = mapping
+        else:
+            table = mapping
+            fn = lambda c: table.get(c, c)  # noqa: E731
+        targets = [fn(c) for c in self.classes]
+        new_classes = tuple(sorted({t for t in targets if t is not None}))
+        lut = np.array([UNLABELLED, *[UNLABELLED if t is None else new_classes.index(t) for t in targets]])
+        sessions = tuple(replace(s, labels=lut[s.labels.astype(np.int64) + 1].astype(np.int16)) for s in self.sessions)
+        return replace(self, classes=new_classes, sessions=sessions)
+
+    def resample(self, fs: float) -> HARDataset:
+        """Resample every session to ``fs`` Hz. See :func:`har_datasets.transforms.resample`."""
+        from har_datasets.transforms.resample import resample
+
+        return resample(self, fs)
+
+    def map_sessions(
+        self, fn: Callable[[np.ndarray], np.ndarray], channels: Sequence[ChannelSpec] | None = None
+    ) -> HARDataset:
+        """Apply ``fn(data) -> data`` to every session. Pass ``channels`` if the layout changes."""
+        channels = tuple(channels) if channels is not None else self.channels
+        sessions = []
+        for s in self.sessions:
+            out = np.asarray(fn(s.data), dtype=np.float32)
+            if out.shape != (len(s), len(channels)):
+                raise ValueError(f"fn returned {out.shape}, expected {(len(s), len(channels))}")
+            sessions.append(replace(s, data=out))
+        return replace(self, channels=channels, sessions=tuple(sessions))
+
+    def window(
+        self,
+        size: float,
+        step: float | None = None,
+        *,
+        label: str = "mode",
+        min_purity: float = 0.0,
+        keep_unlabelled: bool = False,
+    ) -> Windows:
+        """Cut sessions into fixed-length windows. See :func:`har_datasets.transforms.make_windows`."""
+        from har_datasets.transforms.windowing import make_windows
+
+        return make_windows(
+            self, size=size, step=step, label=label, min_purity=min_purity, keep_unlabelled=keep_unlabelled
+        )
+
+    # ---------------------------------------------------------------- tabular view and I/O
+
+    def to_frame(self) -> pd.DataFrame:
+        """Long format: one row per sample with ``subject, session, time, activity`` and one column per channel."""
+        frames = []
+        cats = pd.CategoricalDtype(list(self.classes))
+        for i, s in enumerate(self.sessions):
+            df = pd.DataFrame(s.data, columns=list(self.channel_names))
+            for k, v in s.meta.items():
+                df.insert(0, k, v)
+            df.insert(0, "activity", pd.Series(pd.Categorical.from_codes(s.labels.astype(np.int64), dtype=cats)))
+            df.insert(0, "time", np.arange(len(s)) / self.fs)
+            df.insert(0, "session", np.int32(i))
+            df.insert(0, "subject", s.subject)
+            frames.append(df)
+        return pd.concat(frames, ignore_index=True)
+
+    def save(self, directory: str | Path) -> Path:
+        """Write ``data.parquet`` (long format, zstd) and ``dataset.json`` (metadata) into ``directory``."""
+        directory = Path(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        lengths = np.array([len(s) for s in self.sessions], dtype=np.int64)
+        table = {
+            "subject": pa.array(np.repeat([s.subject for s in self.sessions], lengths)),
+            "session": pa.array(np.repeat(np.arange(len(self.sessions), dtype=np.int32), lengths)),
+            "label": pa.array(np.concatenate([s.labels for s in self.sessions]).astype(np.int16)),
+        }
+        data = np.concatenate([s.data for s in self.sessions], axis=0)
+        for j, name in enumerate(self.channel_names):
+            table[name] = pa.array(np.ascontiguousarray(data[:, j]))
+        tmp = directory / "data.parquet.tmp"
+        pq.write_table(pa.table(table), tmp, compression="zstd")
+        tmp.replace(directory / "data.parquet")
+        meta = {
+            "format_version": FORMAT_VERSION,
+            "name": self.name,
+            "fs": self.fs,
+            "channels": [c.model_dump() for c in self.channels],
+            "classes": list(self.classes),
+            "splits": {k: list(v) for k, v in self.splits.items()},
+            "session_meta": [dict(s.meta) for s in self.sessions],
+            "info": self.info.model_dump(mode="json") if self.info else None,
+            "fingerprint": self.fingerprint,
+        }
+        (directory / "dataset.json").write_text(json.dumps(meta, indent=2))
+        return directory
+
+    @classmethod
+    def load(cls, directory: str | Path) -> HARDataset:
+        """Read a dataset written by :meth:`save`."""
+        directory = Path(directory)
+        meta = json.loads((directory / "dataset.json").read_text())
+        if meta["format_version"] != FORMAT_VERSION:
+            raise ValueError(f"Unsupported format version {meta['format_version']} in {directory}")
+        channels = tuple(ChannelSpec(**c) for c in meta["channels"])
+        table = pq.read_table(directory / "data.parquet")
+        session = table["session"].to_numpy()
+        subject = table["subject"].to_numpy(zero_copy_only=False)
+        labels = table["label"].to_numpy()
+        data = np.stack([table[c.name].to_numpy() for c in channels], axis=1).astype(np.float32, copy=False)
+        bounds = np.flatnonzero(np.diff(session)) + 1
+        starts = np.r_[0, bounds]
+        ends = np.r_[bounds, len(session)]
+        smeta = meta.get("session_meta") or [{}] * len(starts)
+        sessions = tuple(
+            Session(subject=str(subject[a]), data=data[a:b], labels=labels[a:b], meta=m)
+            for a, b, m in zip(starts, ends, smeta, strict=True)
+        )
+        ds = cls(
+            name=meta["name"],
+            fs=float(meta["fs"]),
+            channels=channels,
+            classes=tuple(meta["classes"]),
+            sessions=sessions,
+            splits={k: tuple(v) for k, v in meta["splits"].items()},
+            info=DatasetInfo(**meta["info"]) if meta.get("info") else None,
+        )
+        return ds.with_fingerprint(meta.get("fingerprint"))
+
+
+def concat(datasets: Sequence[HARDataset], name: str | None = None, prefix_subjects: bool = True) -> HARDataset:
+    """Stack datasets with identical ``fs`` and channel names. Classes are unioned.
+
+    Subjects are prefixed with ``<dataset>:`` so they stay distinct.
+    """
+    first = datasets[0]
+    for d in datasets[1:]:
+        if d.fs != first.fs or d.channel_names != first.channel_names:
+            raise ValueError("concat needs identical fs and channel names; use har_datasets.harmonise first")
+    classes = tuple(sorted({c for d in datasets for c in d.classes}))
+    sessions = []
+    for d in datasets:
+        lut = np.array([UNLABELLED, *[classes.index(c) for c in d.classes]], dtype=np.int16)
+        for s in d.sessions:
+            subject = f"{d.name}:{s.subject}" if prefix_subjects else s.subject
+            sessions.append(replace(s, subject=subject, labels=lut[s.labels.astype(np.int64) + 1]))
+    return HARDataset(
+        name=name or "+".join(d.name for d in datasets),
+        fs=first.fs,
+        channels=first.channels,
+        classes=classes,
+        sessions=tuple(sessions),
+    )
+
+
+def _natural_key(s: str) -> list[tuple[int, int, str]]:
+    return [(0, int(t), "") if t.isdigit() else (1, 0, t) for t in re.split(r"(\d+)", s) if t]
