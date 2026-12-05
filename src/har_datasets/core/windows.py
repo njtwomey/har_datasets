@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
@@ -63,11 +64,14 @@ class Windows:
     views: Mapping[str, View] = field(default_factory=dict)
     #: provenance hash (see :mod:`har_datasets.core.cache`); subsets and copies do not inherit it
     fingerprint: str | None = field(default=None, init=False, compare=False, repr=False)
+    #: how the windows were made, as JSON (the flow or pool and its source); recorded in evaluation reports
+    recipe: str | None = field(default=None, init=False, compare=False, repr=False)
 
-    def with_fingerprint(self, fingerprint: str | None) -> Windows:
-        """A shallow copy carrying ``fingerprint`` (arrays are shared, not copied)."""
+    def with_fingerprint(self, fingerprint: str | None, recipe: str | None = None) -> Windows:
+        """A shallow copy carrying ``fingerprint`` and ``recipe`` (default: keep this one's); arrays are shared."""
         out = replace(self)
         object.__setattr__(out, "fingerprint", fingerprint)
+        object.__setattr__(out, "recipe", recipe if recipe is not None else self.recipe)
         return out
 
     def save(self, path: str | Path) -> Path:
@@ -89,6 +93,7 @@ class Windows:
             split_names=np.array(list(self.splits), dtype=str),
             split_values=np.array([",".join(v) for v in self.splits.values()], dtype=str),
             fingerprint=np.array(self.fingerprint or ""),
+            recipe=np.array(self.recipe or ""),
             scale=np.array(self.scale),
             view_names=np.array(list(self.views), dtype=str),
             view_fs=np.array([v.fs for v in self.views.values()], dtype=np.float64),
@@ -128,7 +133,8 @@ class Windows:
                 else {},
             )
             fingerprint = str(z["fingerprint"]) if "fingerprint" in z else ""
-        return w.with_fingerprint(fingerprint or None)
+            recipe = str(z["recipe"]) if "recipe" in z else ""
+        return w.with_fingerprint(fingerprint or None, recipe or None)
 
     @property
     def groups(self) -> StrArray:
@@ -144,6 +150,35 @@ class Windows:
     def n_timesteps(self) -> int:
         """Window length in samples."""
         return int(self.X.shape[2])
+
+    @property
+    def end(self) -> FloatArray:
+        """End time of each window of ``X`` in seconds (for end-aligned multi-scale windows: the tick)."""
+        out: FloatArray = self.start + self.n_timesteps / self.fs
+        return out
+
+    @cached_property
+    def sequences(self) -> FloatArray:
+        """``(n, 2)``: each window's recording (one code per subject and session) and start time in seconds.
+
+        Sequence models take it as ``sequences=`` to put windows in time order (the runner passes it to every
+        estimator whose ``fit`` accepts it; see :mod:`har_datasets.models.sequence`).
+        """
+        from har_datasets.core.sequences import recording_codes
+
+        return np.column_stack([recording_codes(self.subjects, self.sessions), self.start]).astype(np.float64)
+
+    def labelled(self) -> Windows:
+        """Only the windows with a label (those kept with ``keep_unlabelled`` have label ``""``)."""
+        keep = self.y != ""
+        if keep.all():
+            return self
+        out = self[keep]
+        if self.fingerprint is None:
+            return out
+        from har_datasets.core.cache import derive
+
+        return out.with_fingerprint(derive(self.fingerprint, "labelled"), self.recipe)
 
     @property
     def scales(self) -> tuple[str, ...]:
@@ -175,7 +210,7 @@ class Windows:
             return out
         from har_datasets.core.cache import derive
 
-        return out.with_fingerprint(derive(self.fingerprint, f"view:{name}"))
+        return out.with_fingerprint(derive(self.fingerprint, f"view:{name}"), self.recipe)
 
     def __len__(self) -> int:
         return int(self.X.shape[0])
@@ -211,3 +246,45 @@ class Windows:
     def class_counts(self) -> pd.Series:
         """Number of windows per class."""
         return pd.Series(self.y).value_counts().sort_index()
+
+
+def concat_windows(parts: list[Windows], dataset: str) -> Windows:
+    """Stack windows with the same channels, sampling rate and time scales (e.g. of several datasets).
+
+    Sessions are renumbered so that every (subject, session) pair stays distinct; classes are unioned. The result
+    has no fingerprint (set one with :meth:`Windows.with_fingerprint` if it is reproducible).
+
+    Raises:
+        ValueError: If the parts differ in channels, sampling rate, window length or scales.
+    """
+    if not parts:
+        raise ValueError("Nothing to concatenate")
+    first = parts[0]
+    for w in parts[1:]:
+        if w.channel_names != first.channel_names or w.fs != first.fs or w.X.shape[2] != first.X.shape[2]:
+            raise ValueError(f"Cannot stack {w!r} with {first!r}: channels, sampling rate or length differ")
+        if w.scale != first.scale or list(w.views) != list(first.views):
+            raise ValueError("Cannot stack windows with different time scales")
+    offsets = np.cumsum([0, *[int(w.sessions.max()) + 1 if len(w) else 0 for w in parts[:-1]]])
+    views = {
+        name: View(
+            X=np.concatenate([w.views[name].X for w in parts]),
+            fs=v.fs,
+            offset=float(np.average([w.views[name].offset for w in parts], weights=[len(w) for w in parts])),
+        )
+        for name, v in first.views.items()
+    }
+    return Windows(
+        X=np.concatenate([w.X for w in parts]),
+        y=np.concatenate([w.y for w in parts]),
+        subjects=np.concatenate([w.subjects for w in parts]),
+        sessions=np.concatenate([w.sessions + o for w, o in zip(parts, offsets, strict=True)]).astype(np.int32),
+        start=np.concatenate([w.start for w in parts]),
+        purity=np.concatenate([w.purity for w in parts]),
+        fs=first.fs,
+        channels=first.channels,
+        classes=tuple(sorted({c for w in parts for c in w.classes})),
+        dataset=dataset,
+        scale=first.scale,
+        views=views,
+    )

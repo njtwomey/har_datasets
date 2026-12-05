@@ -169,7 +169,7 @@ def plot_per_class(result: Result, metric: str = "f1", *, ax: Axes | None = None
 def plot_folds(result: Evaluation | EvaluationReport, metric: str = "f1_macro", *, ax: Axes | None = None) -> Axes:
     """One dot per outer fold (labelled by its test subjects), with the mean as a vertical line."""
     report = result.report if isinstance(result, Evaluation) else result
-    vals = [f.report.overall.flat().get(metric) for f in report.folds]
+    vals = [f.report.flat().get(metric) for f in report.folds]
     labels = []
     for f in report.folds:
         subjects = ",".join(f.test_subjects)

@@ -90,3 +90,12 @@ def test_ticker_in_flow_roundtrip_and_cache(dataset, tmp_path):
     np.testing.assert_array_equal(hit.views["8s"].X, w.views["8s"].X)
     with pytest.raises(ValueError, match="label_scale"):
         F.Ticker(every=1, scales=[1, 2], label_scale="5s")
+
+
+def test_window_fingerprints_unchanged_by_new_options(dataset):
+    old = '{"size":2.56,"step":1.28,"label":"mode","min_purity":0.0}'
+    assert F.Window(size=2.56, step=1.28).model_dump_json() == old
+    assert '"keep_unlabelled":true' in F.Window(keep_unlabelled=True).model_dump_json()
+    assert F.Window.model_validate_json(F.Window(keep_unlabelled=True).model_dump_json()).keep_unlabelled
+    w = F.Flow(steps=[], window=F.Window(size=2.0, step=1.0, keep_unlabelled=True))(dataset)
+    assert (w.y == "").any() and w.recipe is not None

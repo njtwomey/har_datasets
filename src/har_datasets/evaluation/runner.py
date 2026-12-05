@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import inspect
 import json
+import platform
+import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Protocol, Self, cast
 
@@ -34,8 +38,9 @@ from har_datasets.core.types import FloatArray, Split
 from har_datasets.core.windows import Windows
 from har_datasets.evaluation.fold_features import FoldFeatures
 from har_datasets.evaluation.metrics import compute_report
-from har_datasets.evaluation.report import EvaluationReport, FoldReport
+from har_datasets.evaluation.report import EvaluationReport, FoldReport, Provenance, Report
 from har_datasets.evaluation.splits import Folds
+from har_datasets.evaluation.timeline import frame_segments
 from har_datasets.features.compute import ScaleSpecs, compute_features, is_stateless
 from har_datasets.features.spec import PRESETS, FeatureSet
 from har_datasets.logging import logger
@@ -55,16 +60,44 @@ class Classifier(Protocol):
         ...
 
 
-def _predict(est: Classifier, X: ArrayLike, classes: list[str]) -> tuple[NDArray[np.str_], FloatArray | None]:
-    """Predict labels and, if supported, probabilities aligned to ``classes`` (missing classes get 0)."""
-    predict_proba = getattr(est, "predict_proba", None)
+def _accepts(method: Callable[..., object] | None, name: str) -> bool:
+    """Whether ``method`` takes a parameter called ``name``."""
+    if method is None:
+        return False
+    try:
+        return name in inspect.signature(method).parameters
+    except (TypeError, ValueError):  # pragma: no cover - builtins without signatures
+        return False
+
+
+def _sequence_model(est: Classifier) -> bool:
+    """Whether ``est`` (or the estimator a search tunes) takes ``sequences=``: the windows' order in time."""
+    inner = est.estimator if isinstance(est, BaseSearchCV) else est
+    return _accepts(getattr(inner, "fit", None), "sequences")
+
+
+def _predict(
+    est: Classifier, X: ArrayLike, classes: list[str], sequences: FloatArray | None = None
+) -> tuple[NDArray[np.str_], FloatArray | None]:
+    """Predict labels and, if supported, probabilities aligned to ``classes`` (missing classes get 0).
+
+    Labels are the arg-max of the probabilities, except for sequence models (given ``sequences``), whose
+    ``predict`` decodes whole sequences (e.g. the most likely sequence of activities) and is used as it is.
+    """
+    target = est.best_estimator_ if isinstance(est, BaseSearchCV) and hasattr(est, "best_estimator_") else est
+    kwargs: dict[str, FloatArray] = {}
+    if sequences is not None and _accepts(getattr(target, "predict", None), "sequences"):
+        kwargs["sequences"] = sequences
+    predict_proba = getattr(target, "predict_proba", None)
     if predict_proba is None:
-        return np.asarray(est.predict(X)).astype(str), None
-    raw = np.asarray(predict_proba(X), dtype=np.float64)
-    est_classes = [str(c) for c in getattr(est, "classes_", [])]
+        return np.asarray(target.predict(X, **kwargs)).astype(str), None
+    raw = np.asarray(predict_proba(X, **kwargs), dtype=np.float64)
+    est_classes = [str(c) for c in getattr(target, "classes_", [])]
     proba = np.zeros((raw.shape[0], len(classes)))
     for j, c in enumerate(est_classes):
         proba[:, classes.index(c)] = raw[:, j]
+    if kwargs:
+        return np.asarray(target.predict(X, **kwargs)).astype(str), proba
     return np.asarray(est_classes)[raw.argmax(axis=1)], proba
 
 
@@ -112,15 +145,15 @@ class Evaluation:
             {
                 "fold": f.fold, "test_subjects": ",".join(f.test_subjects), "n_train": f.n_train, "n_test": f.n_test,
                 "fit_seconds": f.fit_seconds, "predict_seconds": f.predict_seconds,
-                "best_params": f.best_params, **f.report.overall.flat(),
+                "best_params": f.best_params, **f.report.flat(),
             }
             for f in self.report.folds
         ]  # fmt: skip
         return pd.DataFrame(rows)
 
     def pooled(self) -> dict[str, float | None]:
-        """Overall metrics on all out-of-fold predictions together."""
-        return self.report.pooled.overall.flat()
+        """Overall (and segment) metrics on all out-of-fold predictions together."""
+        return self.report.pooled.flat()
 
     def summary(self) -> pd.DataFrame:
         """Every overall metric: mean / std / min / max / median over folds, and the pooled value."""
@@ -237,11 +270,7 @@ def _fit_or_load(
         return cast("Classifier", stored), float(seconds) if isinstance(seconds, int | float) else 0.0, key
     est = clone(estimator)
     t0 = time.perf_counter()
-    if _accepts_groups(est):
-        # inner validation / tuning is then held out by subject, from the training subjects only
-        est.fit(X[train], windows.y[train], groups=windows.subjects[train])
-    else:
-        est.fit(X[train], windows.y[train])
+    _fit(est, X[train], windows, train)
     seconds = time.perf_counter() - t0
     if key is not None and cache is not None:
         cache.put_model(
@@ -249,6 +278,25 @@ def _fit_or_load(
                             "train_subjects": list(train_subjects), "fit_seconds": seconds},
         )  # fmt: skip
     return est, seconds, key
+
+
+def _fit(est: Classifier, X: np.ndarray, windows: Windows, rows: np.ndarray | slice) -> None:
+    """Fit on ``windows[rows]``: with ``groups=`` (subjects) and ``sequences=`` (order in time) if ``est`` takes them.
+
+    With subjects, inner validation and tuning are held out by subject, from the training subjects only.
+    """
+    kwargs: dict[str, np.ndarray] = {}
+    if _accepts_groups(est):
+        kwargs["groups"] = windows.subjects[rows]
+    if _sequence_model(est):
+        kwargs["sequences"] = windows.sequences[rows]
+    est.fit(X, windows.y[rows], **kwargs)
+
+
+def _with_segments(report: Report, frame: pd.DataFrame) -> Report:
+    """``report`` plus the segment metrics of the predictions in ``frame``."""
+    segments = frame_segments(frame)
+    return report if segments is None else report.model_copy(update={"segments": segments})
 
 
 def _run_fold(
@@ -264,9 +312,10 @@ def _run_fold(
     train, test = split
     est, fit_seconds, key = _fit_or_load(estimator, windows, X, train, fold, cache, data_key)
     t1 = time.perf_counter()
-    pred, proba = _predict(est, X[test], classes)
+    pred, proba = _predict(est, X[test], classes, windows.sequences[test] if _sequence_model(est) else None)
     t2 = time.perf_counter()
-    report = compute_report(windows.y[test], pred, proba, classes)
+    frame = _prediction_frame(windows, test, pred, proba, classes, fold)
+    report = _with_segments(compute_report(windows.y[test], pred, proba, classes), frame)
     best_params, best_score = _search_outcome(est)
     test_subjects = sorted(np.unique(windows.subjects[test]).tolist())
     o = report.overall
@@ -280,15 +329,73 @@ def _run_fold(
         n_train=len(train), n_test=len(test), fit_seconds=fit_seconds, predict_seconds=t2 - t1,
         best_params=best_params, best_inner_score=best_score, model_key=key, report=report,
     )  # fmt: skip
-    return fold_report, _prediction_frame(windows, test, pred, proba, classes, fold)
+    return fold_report, frame
 
 
-def _finish(strategy: str, classes: list[str], results: Sequence[tuple[FoldReport, pd.DataFrame]]) -> Evaluation:
+#: packages whose versions are recorded in every report (when installed)
+_VERSIONED = ("har-datasets", "numpy", "scipy", "pandas", "scikit-learn", "torch", "lightning")
+
+
+def _versions() -> dict[str, str]:
+    out = {"python": platform.python_version()}
+    for name in _VERSIONED:
+        if name in {"torch", "lightning"} and name not in sys.modules:
+            continue  # only when the evaluation could have used them
+        try:
+            out[name] = version(name)
+        except PackageNotFoundError:
+            continue
+    return out
+
+
+def _describe(obj: object) -> JsonValue:
+    """A JSON description of a model or feature extractor: its component spec, else its class and repr."""
+    try:
+        return cast("JsonValue", Component.from_object(obj).model_dump(mode="json"))
+    except TypeError:
+        return {"class": f"{type(obj).__module__}.{type(obj).__qualname__}", "repr": repr(obj)[:2000]}
+
+
+def _describe_features(features: FeatureSpec | FoldFeatures | None) -> JsonValue:  # noqa: PLR0911
+    if features is None:
+        return None
+    if isinstance(features, str):
+        return {"preset": features, "spec": PRESETS[features].model_dump(mode="json")}
+    if isinstance(features, FeatureSet | Component):
+        return cast("JsonValue", features.model_dump(mode="json"))
+    if isinstance(features, np.ndarray):
+        return {"precomputed": list(features.shape)}
+    if isinstance(features, FoldFeatures):
+        some = next(iter(features.extractors.values()))
+        learned = {k: _describe(v) for k, v in some.items()} if isinstance(some, Mapping) else _describe(some)
+        return {"learned": learned, "folds": features.folds.strategy, "key": features.key, "n": len(features.names)}
+    if isinstance(features, Mapping):
+        return {str(k): _describe_features(v) for k, v in features.items()}
+    return _describe(features)
+
+
+def _provenance(
+    windows: Windows, features: FeatureSpec | FoldFeatures | None, estimator: Classifier, data_key: str | None
+) -> Provenance:
+    return Provenance(
+        dataset=windows.dataset, n_windows=len(windows), windows=windows.fingerprint,
+        recipe=cast("JsonValue", json.loads(windows.recipe)) if windows.recipe else None,
+        features=_describe_features(features), model=_describe(estimator), data_key=data_key, versions=_versions(),
+        created=datetime.now(UTC).isoformat(timespec="seconds"),
+    )  # fmt: skip
+
+
+def _finish(
+    strategy: str,
+    classes: list[str],
+    results: Sequence[tuple[FoldReport, pd.DataFrame]],
+    provenance: Provenance | None = None,
+) -> Evaluation:
     predictions = pd.concat([r[1] for r in results], ignore_index=True)
     cols = [f"{PROBA_PREFIX}{c}" for c in classes]
     proba = predictions[cols].to_numpy(dtype=np.float64) if all(c in predictions for c in cols) else None
-    pooled = compute_report(predictions["y_true"], predictions["y_pred"], proba, classes)
-    report = EvaluationReport.from_folds(strategy, classes, [r[0] for r in results], pooled)
+    pooled = _with_segments(compute_report(predictions["y_true"], predictions["y_pred"], proba, classes), predictions)
+    report = EvaluationReport.from_folds(strategy, classes, [r[0] for r in results], pooled, provenance)
     acc, f1 = report.across_folds["accuracy"], report.across_folds["f1_macro"]
     logger.info(
         "Done: f1_macro={:.3f}±{:.3f} acc={:.3f}±{:.3f} (pooled f1_macro={:.3f})",
@@ -488,7 +595,7 @@ def fit_evaluate(
     results: list[tuple[FoldReport, pd.DataFrame]] = Parallel(n_jobs=n_jobs)(
         delayed(_run_fold)(estimator, windows, inputs(i), i, s, classes, cache, data_key) for i, s in splits
     )
-    return _finish(name, classes, results)
+    return _finish(name, classes, results, _provenance(windows, features, estimator, data_key))
 
 
 def fit_evaluate_transfer(
@@ -527,20 +634,16 @@ def fit_evaluate_transfer(
     transformer = None if features is None else _as_transformer(features, train)
     est = clone(_assemble(model, transformer, grid_search, inner_splits, n_iter, scoring))
     t0 = time.perf_counter()
-    if _accepts_groups(est):
-        est.fit(train.X, train.y, groups=train.subjects)
-    else:
-        est.fit(train.X, train.y)
+    _fit(est, train.X, train, slice(None))
     t1 = time.perf_counter()
-    pred, proba = _predict(est, test.X, classes)
+    pred, proba = _predict(est, test.X, classes, test.sequences if _sequence_model(est) else None)
     t2 = time.perf_counter()
+    frame = _prediction_frame(test, np.arange(len(test)), pred, proba, classes, 0)
     best_params, best_score = _search_outcome(est)
     fold = FoldReport(
         fold=0, train_subjects=sorted(set(train.subjects.tolist())), test_subjects=sorted(set(test.subjects.tolist())),
         n_train=len(train), n_test=len(test), fit_seconds=t1 - t0, predict_seconds=t2 - t1,
         train_dataset=train.dataset, test_dataset=test.dataset, best_params=best_params, best_inner_score=best_score,
-        report=compute_report(test.y, pred, proba, classes),
+        report=_with_segments(compute_report(test.y, pred, proba, classes), frame),
     )  # fmt: skip
-    return _finish(
-        "transfer", classes, [(fold, _prediction_frame(test, np.arange(len(test)), pred, proba, classes, 0))]
-    )
+    return _finish("transfer", classes, [(fold, frame)], _provenance(test, features, est, None))

@@ -65,3 +65,16 @@ def test_with_columns_and_cache(dataset, tmp_path):
     b = hd.fit_evaluate(w, _model(), features=both, cache=cache)  # classifier folds now loaded
     assert [f.model_key for f in a.report.folds] == [f.model_key for f in b.report.folds]
     assert all(f.model_key for f in a.report.folds)
+
+
+def test_one_extractor_per_scale(dataset):
+    from har_datasets.transforms import make_multiscale_windows
+
+    w = make_multiscale_windows(dataset, 1.0, [1, 4])
+    sc = hd.fit_features(w, {"1s": _extractor(w.fs), "4s": _extractor(w.fs)}, "kfold-2")
+    assert sc.names[0].startswith("1s/") and sc.names[-1].startswith("4s/") and len(sc.names) == 24
+    assert set(sc.extractor(0)) == {"1s", "4s"}
+    assert sc.matrix(1, w).shape == (len(w), 24)
+    assert hd.fit_evaluate(w, _model(), features=sc).report.across_folds["accuracy"].mean > 0.5
+    with pytest.raises(KeyError):
+        hd.fit_features(w, {"9s": _extractor(w.fs)}, "kfold-2")

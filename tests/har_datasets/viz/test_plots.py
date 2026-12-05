@@ -55,3 +55,20 @@ def test_result_plots(windows):
     viz.plot_comparison({"small": a, "large": b})
     viz.plot_class_delta(a, b, labels=("small", "large"))
     assert hd.viz is viz
+
+
+def test_timeline_and_comparison_plots(windows):
+    from sklearn.dummy import DummyClassifier
+
+    folds = hd.Folds.make(windows, "loso")
+    a = hd.fit_evaluate(windows, RandomForestClassifier(n_estimators=10, random_state=0), features="statistical",
+                        strategy=folds)  # fmt: skip
+    b = hd.fit_evaluate(windows, DummyClassifier(), features="statistical", strategy=folds)
+    ax = viz.plot_timeline({"forest": a, "majority": b})
+    assert [t.get_text() for t in ax.get_yticklabels()] == ["true", "forest", "majority"]
+    viz.plot_timeline(a, subject="1", start=0, end=30)
+    c = hd.compare({"forest": a, "majority": b, "again": a})
+    viz.plot_paired(c)
+    viz.plot_differences(c)
+    ax = viz.plot_critical_difference(c)
+    assert any("CD =" in t.get_text() for t in ax.texts)

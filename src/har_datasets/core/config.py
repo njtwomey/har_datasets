@@ -36,7 +36,7 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(env_prefix="HAR_", env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
-    data_home: Path = Field(Path(".data_caches"), description="Root for datasets, caches and results")
+    data_home: Path = Field(Path(".data_caches"), description="Root for datasets, caches and results (see data_home())")
     log_level: LogLevel = Field("INFO", description="Default log level")
     log_file: Path | None = Field(None, description="Optional log file")
 
@@ -47,9 +47,29 @@ def get_settings() -> Settings:
     return Settings()
 
 
+#: name of the default data home, looked for in the working directory and its parents
+DEFAULT_HOME = ".data_caches"
+
+
 def data_home(home: str | Path | None = None) -> Path:
-    """Root directory for data: the explicit argument, else ``HAR_DATA_HOME``, else ``./.data_caches``."""
-    return Path(home if home is not None else get_settings().data_home).expanduser()
+    """Root directory for data: the explicit argument, else ``HAR_DATA_HOME``, else ``.data_caches``.
+
+    Without an explicit setting, the first existing ``.data_caches`` in the working directory or one of its
+    parents is used (so code run from a sub-folder, such as a notebook, finds the project's data), else
+    ``./.data_caches``.
+    """
+    if home is not None:
+        return Path(home).expanduser()
+    settings = get_settings()
+    if "data_home" in settings.model_fields_set:
+        return settings.data_home.expanduser()
+    here = Path(DEFAULT_HOME)
+    if here.is_dir():
+        return here
+    for parent in Path.cwd().resolve().parents:
+        if (parent / DEFAULT_HOME).is_dir():
+            return parent / DEFAULT_HOME
+    return here
 
 
 def catalogue_dir(home: str | Path | None = None) -> Path:

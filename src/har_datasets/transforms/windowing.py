@@ -55,7 +55,7 @@ def make_windows(
             continue
         # (n, C, T) view without copying the session
         Xs.append(sliding_window_view(s.data, T, axis=0)[::S][:n])
-        lab = sliding_window_view(s.labels, T)[::S][:n].astype(np.int64) + 1  # 0 == unlabelled
+        lab = sliding_window_view(s.labels, T)[::S][:n].astype(np.int16) + 1  # 0 == unlabelled
         counts = np.stack([(lab == k).sum(axis=1) for k in range(K + 1)], axis=1)
         mode = counts.argmax(axis=1)
         win_codes = mode if label == "mode" else lab[:, T // 2]
@@ -73,16 +73,23 @@ def make_windows(
     keep = purity_a >= min_purity
     if not keep_unlabelled:
         keep &= codes_a != UNLABELLED
-    # Concatenating the views makes the one copy we need (only of kept windows).
+    # The one copy we need (of kept windows only), filled session by session from the views.
     offsets = np.cumsum([0, *[len(x) for x in Xs]])
-    X = np.concatenate([x[keep[a:b]] for x, a, b in zip(Xs, offsets[:-1], offsets[1:], strict=True)], axis=0)
+    X = np.empty((int(keep.sum()), len(dataset.channels), T), dtype=np.float32)
+    row = 0
+    for x, a, b in zip(Xs, offsets[:-1], offsets[1:], strict=True):
+        k = keep[a:b]
+        m = int(k.sum())
+        if m:
+            X[row : row + m] = x[k]
+            row += m
     logger.debug(
         "{}: {} candidate windows of {} samples, kept {} (min_purity={}, keep_unlabelled={})",
         dataset.name, len(codes_a), T, int(keep.sum()), min_purity, keep_unlabelled,
     )  # fmt: skip
     names = np.array(["", *dataset.classes], dtype=object)
     return Windows(
-        X=np.ascontiguousarray(X, dtype=np.float32),
+        X=X,
         y=names[codes_a[keep] + 1].astype(str),
         subjects=np.concatenate(subj)[keep].astype(str),
         sessions=np.concatenate(sess)[keep],

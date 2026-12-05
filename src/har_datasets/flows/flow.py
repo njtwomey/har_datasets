@@ -2,9 +2,18 @@
 
 from __future__ import annotations
 
-from typing import Literal
+import json
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from har_datasets.core.cache import Cache, derive
 from har_datasets.core.dataset import HARDataset
@@ -23,10 +32,18 @@ class Window(BaseModel):
     step: float | None = Field(1.28, gt=0, description="Stride in seconds (default: no overlap)")
     label: Literal["mode", "center"] = "mode"
     min_purity: float = Field(0.0, ge=0, le=1)
+    keep_unlabelled: bool = Field(False, description='Keep unlabelled windows (label ""), e.g. for pre-training')
+
+    @model_serializer(mode="wrap")
+    def _compact(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Leave ``keep_unlabelled`` out unless set, so fingerprints from before it existed stay valid."""
+        return _drop_default(handler(self), "keep_unlabelled", self.keep_unlabelled)
 
     def __call__(self, ds: HARDataset) -> Windows:
         """Window the dataset; the windows' fingerprint derives from the dataset's."""
-        windows = make_windows(ds, self.size, self.step, label=self.label, min_purity=self.min_purity)
+        windows = make_windows(
+            ds, self.size, self.step, label=self.label, min_purity=self.min_purity, keep_unlabelled=self.keep_unlabelled
+        )
         return windows.with_fingerprint(derive(ds.fingerprint, self) if ds.fingerprint else None)
 
 
@@ -52,6 +69,12 @@ class Ticker(BaseModel):
     label_scale: str | None = Field(None, description="Scale whose window labels the tick (default: shortest)")
     min_purity: float = Field(0.0, ge=0, le=1)
     pad: bool = Field(False, description="Keep ticks whose windows overhang a session, repeating edge values")
+    keep_unlabelled: bool = Field(False, description='Keep unlabelled ticks (label ""), e.g. for pre-training')
+
+    @model_serializer(mode="wrap")
+    def _compact(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Leave ``keep_unlabelled`` out unless set, so fingerprints from before it existed stay valid."""
+        return _drop_default(handler(self), "keep_unlabelled", self.keep_unlabelled)
 
     @field_validator("scales", mode="before")
     @classmethod
@@ -75,9 +98,15 @@ class Ticker(BaseModel):
         """Cut the multi-scale windows; their fingerprint derives from the dataset's."""
         windows = make_multiscale_windows(
             ds, self.every, self.scales, align=self.align, label=self.label, label_scale=self.label_scale,
-            min_purity=self.min_purity, pad=self.pad,
+            min_purity=self.min_purity, pad=self.pad, keep_unlabelled=self.keep_unlabelled,
         )  # fmt: skip
         return windows.with_fingerprint(derive(ds.fingerprint, self) if ds.fingerprint else None)
+
+
+def _drop_default(data: dict[str, Any], key: str, value: bool) -> dict[str, Any]:
+    if not value:
+        data.pop(key, None)
+    return data
 
 
 def _default_steps() -> list[AnyStep]:
@@ -95,6 +124,10 @@ class Flow(BaseModel):
     description: str = ""
     steps: list[AnyStep] = Field(default_factory=_default_steps)
     window: Window | Ticker = Window()
+
+    def recipe(self, source: str) -> str:
+        """How this flow makes windows from the dataset ``source``, as JSON (kept on the windows, and in reports)."""
+        return json.dumps({"source": source, "flow": self.model_dump(mode="json")})
 
     def fingerprints(self, source: str) -> list[str]:
         """Cache keys along the flow: the source, the result of each step, then the windows."""
@@ -138,8 +171,10 @@ class Flow(BaseModel):
             hit = cache.get_windows(self.fingerprints(ds.fingerprint)[-1])
             if hit is not None:
                 logger.info("Flow on {}: windows cached", ds.name)
-                return hit
+                recipe = self.recipe(ds.name)
+                return hit if hit.recipe == recipe else hit.with_fingerprint(hit.fingerprint, recipe)
         windows = self.window(self.transform(ds, cache))
+        windows = windows.with_fingerprint(windows.fingerprint, self.recipe(ds.name))
         if cache is not None:
             cache.put_windows(windows)
         logger.info("Flow on {} -> {}", ds.name, windows)

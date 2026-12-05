@@ -10,6 +10,14 @@ it may only see fold *k*'s training subjects, and it is only valid for those fol
 
 ``fit_evaluate`` refuses learned features on other folds or other windows, so a representation can never be
 evaluated on subjects it was fitted on.
+
+Two variations:
+
+* **Per time scale** (multi-scale windows): pass ``{"1s": SparseCodingFeatures(...), "20s": ...}``; each scale's
+  extractor is fitted on that scale, and the features are put side by side (columns ``"<scale>/<name>"``).
+* **Pre-training on more data**: ``pretrain=`` other windows in the same layout (typically a
+  :class:`~har_datasets.flows.pool.Pool` of many datasets, unlabelled windows included). Fold *k*'s extractor is
+  then fitted, without labels, on all of them except the windows of fold *k*'s test subjects.
 """
 
 from __future__ import annotations
@@ -80,7 +88,7 @@ class FoldFeatures:
     """
 
     folds: Folds
-    extractors: Mapping[int, Transformer]
+    extractors: Mapping[int, Transformer | Mapping[str, Transformer]]
     train_subjects: Mapping[int, list[str]]
     names: list[str]
     signature: str
@@ -93,13 +101,15 @@ class FoldFeatures:
 
     def __repr__(self) -> str:
         some = next(iter(self.extractors.values()))
-        return (
-            f"FoldFeatures({type(some).__name__}, {self.folds.strategy}, folds={len(self.extractors)}, "
-            f"features={len(self.names)})"
+        kind = (
+            "{" + ", ".join(f"{k}: {type(v).__name__}" for k, v in some.items()) + "}"
+            if isinstance(some, Mapping)
+            else type(some).__name__
         )
+        return f"FoldFeatures({kind}, {self.folds.strategy}, folds={len(self.extractors)}, features={len(self.names)})"
 
-    def extractor(self, fold: int) -> Transformer:
-        """The extractor fitted for ``fold`` (fitted on its training subjects only)."""
+    def extractor(self, fold: int) -> Transformer | Mapping[str, Transformer]:
+        """The extractor fitted for ``fold`` (fitted on its training subjects only; one per scale if per scale)."""
         return self.extractors[fold]
 
     def check(self, windows: Windows, folds: Folds | None = None) -> None:
@@ -121,7 +131,11 @@ class FoldFeatures:
         """Features of every window (training and test) from fold ``fold``'s extractor (computed once)."""
         self.check(windows)
         if fold not in self._memo:
-            F = np.asarray(self.extractors[fold].transform(windows.X), dtype=np.float64)
+            ext = self.extractors[fold]
+            if isinstance(ext, Mapping):
+                F = np.hstack([np.asarray(e.transform(windows.view(s).X), dtype=np.float64) for s, e in ext.items()])
+            else:
+                F = np.asarray(ext.transform(windows.X), dtype=np.float64)
             self._memo[fold] = F if self.extra is None else np.hstack([F, self.extra])
         return self._memo[fold]
 
@@ -142,15 +156,30 @@ class FoldFeatures:
         return replace(self, names=[*self.names, *names], key=key, extra=np.asarray(extra, np.float64), _memo={})
 
 
+def _pretrain_rows(windows: Windows, pretrain: Windows, test: np.ndarray) -> np.ndarray:
+    """Rows of ``pretrain`` not from the test subjects (named as in ``windows``, or ``<dataset>:<subject>``)."""
+    held_out = np.unique(windows.subjects[test]).astype(str)
+    names = np.concatenate([held_out, np.char.add(f"{windows.dataset}:", held_out)])
+    return np.flatnonzero(~np.isin(pretrain.subjects, names))
+
+
 def _fit_one(
-    extractor: object, windows: Windows, fold: int, split: Split, cache: Cache | None, spec: str | None
+    extractor: object,
+    windows: Windows,
+    fold: int,
+    split: Split,
+    cache: Cache | None,
+    spec: str | None,
+    pretrain: Windows | None = None,
 ) -> tuple[int, Transformer, list[str], float, bool]:
-    train, _ = split
-    subjects = sorted(np.unique(windows.subjects[train]).tolist())
+    train, test = split
+    rows = None if pretrain is None else _pretrain_rows(windows, pretrain, test)
+    source = windows if pretrain is None else pretrain
+    subjects = sorted(np.unique(source.subjects[train if rows is None else rows]).tolist())
     key = None
-    if cache is not None and cache.models and spec is not None and windows.fingerprint is not None:
+    if cache is not None and cache.models and spec is not None and source.fingerprint is not None:
         payload = json.dumps({"extractor": spec, "train_subjects": subjects, "sklearn": sklearn.__version__})
-        key = derive(windows.fingerprint, f"features-fit|{payload}")
+        key = derive(source.fingerprint, f"features-fit|{payload}")
         if (stored := cache.get_model(key)) is not None:
             meta = read_manifest(cache.model_path(key)).get("meta")
             seconds = meta.get("fit_seconds") if isinstance(meta, dict) else None
@@ -164,9 +193,13 @@ def _fit_one(
             )
     est = cast("Transformer", clone(extractor))
     t0 = time.perf_counter()
-    est.fit(windows.X[train], windows.y[train])
+    if rows is None:
+        est.fit(windows.X[train], windows.y[train])
+    else:  # unsupervised: the pool's labels (and its unlabelled windows) are not the target's
+        est.fit(source.X[rows])
     seconds = time.perf_counter() - t0
-    logger.info("fold {}: fitted {} on {} training windows in {:.1f}s", fold, type(est).__name__, len(train), seconds)
+    n = len(train) if rows is None else len(rows)
+    logger.info("fold {}: fitted {} on {} windows in {:.1f}s", fold, type(est).__name__, n, seconds)
     if key is not None and cache is not None:
         cache.put_model(key, est, meta={"dataset": windows.dataset, "fold": fold, "train_subjects": list(subjects),
                                         "fit_seconds": seconds, "kind": "features"})  # fmt: skip
@@ -175,9 +208,10 @@ def _fit_one(
 
 def fit_features(
     windows: Windows,
-    extractor: object,
+    extractor: object | Mapping[str, object],
     strategy: str | Folds = "loso",
     *,
+    pretrain: Windows | None = None,
     cache: Cache | None = None,
     n_jobs: int | None = None,
 ) -> FoldFeatures:
@@ -187,25 +221,41 @@ def fit_features(
         windows: The windows (the extractor sees ``windows.X``; labels are passed too, for supervised extractors).
         extractor: An unfitted scikit-learn style transformer on ``(n, channels, time)`` windows, e.g.
             :class:`~har_datasets.features.SparseCodingFeatures` or
-            ``har_datasets.models.deep.ConvAutoencoderFeatures``. It is cloned per fold.
+            ``har_datasets.models.deep.ConvAutoencoderFeatures``. It is cloned per fold. For multi-scale windows,
+            a mapping from scale to extractor fits one per scale (scales left out get none).
         strategy: The outer folds (a :class:`~har_datasets.evaluation.splits.Folds` or a strategy name).
+        pretrain: Fit the extractors on these windows instead (same channels and length, e.g. a pool of many
+            datasets; no labels are used), leaving out fold *k*'s test subjects for fold *k*. Subjects match by
+            name, or as ``<dataset>:<subject>`` (how a :class:`~har_datasets.flows.pool.Pool` names them).
         cache: With ``Cache(models=True)``, fitted extractors are stored (keyed by windows, extractor and training
             subjects) and loaded by later calls on the same folds.
         n_jobs: Folds fitted in parallel (joblib semantics).
 
     Returns:
         The per-fold fitted extractors, ready for ``fit_evaluate(..., features=...)``.
+
+    Raises:
+        ValueError: If ``pretrain`` has another layout than ``windows``.
+        KeyError: If a per-scale mapping names a scale the windows do not have.
     """
     folds = Folds.make(windows, strategy) if isinstance(strategy, str) else strategy
+    if isinstance(extractor, Mapping):
+        return _per_scale(windows, extractor, folds, pretrain, cache, n_jobs)
+    if pretrain is not None and pretrain.X.shape[1:] != windows.X.shape[1:]:
+        raise ValueError(
+            f"pretrain windows {pretrain.X.shape[1:]} do not match {windows.X.shape[1:]}: use the same layout "
+            "(for a dataset of a pool, pool.member(name))"
+        )
     spec = _spec(extractor)
     fitted = Parallel(n_jobs=n_jobs)(
-        delayed(_fit_one)(extractor, windows, i, s, cache, spec) for i, s in folds.indexed_splits(windows)
+        delayed(_fit_one)(extractor, windows, i, s, cache, spec, pretrain) for i, s in folds.indexed_splits(windows)
     )
     first = fitted[0][1]
     names = [str(n) for n in first.get_feature_names_out()] if hasattr(first, "get_feature_names_out") else []
     if not names:
         names = [f"f{k}" for k in range(np.asarray(first.transform(windows.X[:1])).shape[1])]
     fp = windows.fingerprint
+    source = "" if pretrain is None else f"|pretrain={_signature(pretrain)}"
     return FoldFeatures(
         folds=folds,
         extractors={f: e for f, e, *_ in fitted},
@@ -213,7 +263,42 @@ def fit_features(
         names=names,
         signature=_signature(windows),
         n_windows=len(windows),
-        key=None if fp is None or spec is None else derive(fp, f"fold-features|{spec}"),
+        key=None if fp is None or spec is None else derive(fp, f"fold-features|{spec}{source}"),
         fit_seconds={f: t for f, _, _, t, _ in fitted},
         from_cache=tuple(f for f, *_, loaded in fitted if loaded),
+    )
+
+
+def _per_scale(
+    windows: Windows,
+    extractors: Mapping[str, object],
+    folds: Folds,
+    pretrain: Windows | None,
+    cache: Cache | None,
+    n_jobs: int | None,
+) -> FoldFeatures:
+    """One extractor per time scale, fitted on that scale's windows; features side by side."""
+    unknown = sorted(set(extractors) - set(windows.scales))
+    if unknown:
+        raise KeyError(f"No time scale(s) {unknown} in {windows!r}; available: {list(windows.scales)}")
+    scales = [s for s in windows.scales if s in extractors]
+    parts = {
+        s: fit_features(
+            windows.view(s), extractors[s], folds, pretrain=None if pretrain is None else pretrain.view(s),
+            cache=cache, n_jobs=n_jobs,
+        )
+        for s in scales
+    }  # fmt: skip
+    first = parts[scales[0]]
+    keys = [p.key for p in parts.values()]
+    return FoldFeatures(
+        folds=folds,
+        extractors={f: {s: cast("Transformer", parts[s].extractors[f]) for s in scales} for f in first.extractors},
+        train_subjects=first.train_subjects,
+        names=[f"{s}/{n}" if s else n for s in scales for n in parts[s].names],
+        signature=_signature(windows),
+        n_windows=len(windows),
+        key=None if any(k is None for k in keys) else derive(";".join(cast("list[str]", keys)), "per-scale"),
+        fit_seconds={f: sum(p.fit_seconds.get(f, 0.0) for p in parts.values()) for f in first.extractors},
+        from_cache=tuple(sorted(set.intersection(*(set(p.from_cache) for p in parts.values())))),
     )

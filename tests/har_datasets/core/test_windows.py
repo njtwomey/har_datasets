@@ -28,3 +28,16 @@ def test_multiscale_view_subset_and_roundtrip(dataset, tmp_path):
     assert loaded.views["4s"].offset == w.views["4s"].offset
     with pytest.raises(KeyError):
         w.view("9s")
+
+
+def test_labelled_end_and_concat(dataset):
+    from har_datasets.core.windows import concat_windows
+
+    w = dataset.window(2.0, 1.0, keep_unlabelled=True).with_fingerprint("fp", '{"source": "x"}')
+    assert (w.y == "").any()
+    lab = w.labelled()
+    assert (lab.y != "").all() and lab.fingerprint not in {None, "fp"} and lab.recipe == w.recipe
+    np.testing.assert_allclose(w.end - w.start, 2.0)
+    both = concat_windows([lab, lab], "two")
+    assert len(both) == 2 * len(lab) and both.dataset == "two" and both.fingerprint is None
+    assert len(np.unique(both.sequences[:, 0])) == 2 * len(np.unique(lab.sequences[:, 0]))

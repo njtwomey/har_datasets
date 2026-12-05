@@ -63,7 +63,8 @@ class Folds(BaseModel):
 
         Args:
             source: Windows, a dataset, or subject ids.
-            strategy: ``loso``, ``kfold`` / ``kfold-<k>``, ``holdout``, or ``predefined`` / ``predefined-<name>``.
+            strategy: ``loso``, ``kfold`` / ``kfold-<k>``, ``holdout``, ``predefined`` / ``predefined-<name>``, or
+                ``lodo`` (leave one dataset out, for pooled windows whose subjects are ``<dataset>:<subject>``).
             seed: Seed for ``kfold`` and ``holdout`` subject permutations.
             predefined: Named test-subject lists (default: the source's ``splits``).
 
@@ -83,6 +84,11 @@ class Folds(BaseModel):
                 raise ValueError(f"n_splits={k} > number of subjects ({len(subjects)})")
             groups = np.array_split(np.random.default_rng(seed).permutation(subjects), k)
             test = [sorted(str(s) for s in g) for g in groups]
+        elif strategy == "lodo":
+            prefixes = sorted({str(s).split(":", 1)[0] for s in subjects})
+            if any(":" not in str(s) for s in subjects) or len(prefixes) < 2:
+                raise ValueError("lodo needs pooled subjects named <dataset>:<subject>, from at least two datasets")
+            test = [sorted(str(s) for s in subjects if str(s).split(":", 1)[0] == p) for p in prefixes]
         elif strategy == "holdout":
             n_test = max(1, round(0.3 * len(subjects)))
             test = [sorted(str(s) for s in np.random.default_rng(seed).permutation(subjects)[:n_test])]

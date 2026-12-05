@@ -5,8 +5,11 @@
 * :mod:`~har_datasets.evaluation.report`: the typed results schema (``EvaluationReport``, saved as JSON)
 * :mod:`~har_datasets.evaluation.runner`: ``fit_evaluate`` / ``fit_evaluate_transfer`` -> ``Evaluation``
 * :mod:`~har_datasets.evaluation.fold_features`: ``fit_features``: learned representations, fitted once per fold
+* :mod:`~har_datasets.evaluation.timeline`: segment metrics of predictions over time (edit score, segmental F1, ...)
+* :mod:`~har_datasets.evaluation.compare`: ``compare``: statistical tests between methods, on one or many datasets
 """
 
+from har_datasets.evaluation.compare import Comparison, compare, nemenyi_cd, scores
 from har_datasets.evaluation.fold_features import FoldFeatures, fit_features
 from har_datasets.evaluation.metrics import compute_report, expected_calibration_error, score
 from har_datasets.evaluation.report import (
@@ -17,16 +20,22 @@ from har_datasets.evaluation.report import (
     EvaluationReport,
     FoldReport,
     OverallMetrics,
+    PredictedEvents,
+    Provenance,
     Report,
+    SegmentMetrics,
     Stats,
+    TrueEvents,
 )
 from har_datasets.evaluation.runner import Evaluation, fit_evaluate, fit_evaluate_transfer
 from har_datasets.evaluation.splits import Folds, get_splits, holdout, loso, predefined, subject_kfold
+from har_datasets.evaluation.timeline import frame_segments, segment_metrics
 
 __all__ = [
     "Averages",
     "Calibration",
     "ClassMetrics",
+    "Comparison",
     "Confusion",
     "Evaluation",
     "EvaluationReport",
@@ -34,17 +43,26 @@ __all__ = [
     "FoldReport",
     "Folds",
     "OverallMetrics",
+    "PredictedEvents",
+    "Provenance",
     "Report",
+    "SegmentMetrics",
     "Stats",
+    "TrueEvents",
+    "compare",
     "compute_report",
     "expected_calibration_error",
     "fit_evaluate",
     "fit_evaluate_transfer",
     "fit_features",
+    "frame_segments",
     "get_splits",
     "holdout",
     "loso",
+    "nemenyi_cd",
     "predefined",
     "score",
+    "scores",
+    "segment_metrics",
     "subject_kfold",
 ]
