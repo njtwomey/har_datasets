@@ -4,14 +4,14 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from har_datasets.core.cache import Cache, derive
 from har_datasets.core.dataset import HARDataset
 from har_datasets.core.windows import Windows
 from har_datasets.flows.steps import AnyStep, Resample, Select
 from har_datasets.logging import logger
-from har_datasets.transforms.windowing import make_windows
+from har_datasets.transforms.windowing import Align, Scale, make_multiscale_windows, make_windows
 
 
 class Window(BaseModel):
@@ -30,12 +30,62 @@ class Window(BaseModel):
         return windows.with_fingerprint(derive(ds.fingerprint, self) if ds.fingerprint else None)
 
 
+class Ticker(BaseModel):
+    """Multi-scale windowing: windows of several lengths anchored to a common clock.
+
+    A tick fires every ``every`` seconds; at each tick one window per scale is cut (by default ending at the
+    tick, so a ``[1, 5, 20]`` ticker sees the last 1, 5 and 20 seconds). The result has one row per tick: ``X``
+    is the label scale and ``views`` the others (see
+    :func:`~har_datasets.transforms.windowing.make_multiscale_windows`)::
+
+        Flow(steps=[...], window=Ticker(every=1.0, scales=[1, 5, Scale(size=20, fs=10)]))
+
+    Numbers in ``scales`` are shorthand for ``Scale(size=...)``.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    every: float = Field(gt=0, description="Tick period in seconds")
+    scales: list[Scale] = Field(min_length=1, description="Window lengths (seconds) or Scale objects")
+    align: Align = "end"
+    label: Literal["mode", "anchor"] = "mode"
+    label_scale: str | None = Field(None, description="Scale whose window labels the tick (default: shortest)")
+    min_purity: float = Field(0.0, ge=0, le=1)
+    pad: bool = Field(False, description="Keep ticks whose windows overhang a session, repeating edge values")
+
+    @field_validator("scales", mode="before")
+    @classmethod
+    def _numbers_are_sizes(cls, value: object) -> object:
+        """Accept plain numbers as window lengths."""
+        if isinstance(value, list | tuple):
+            return [{"size": v} if isinstance(v, int | float) else v for v in value]
+        return value
+
+    @model_validator(mode="after")
+    def _check_names(self) -> Ticker:
+        """Scales must have distinct lengths, and the label scale must be one of them."""
+        names = [s.name for s in self.scales]
+        if len(set(names)) != len(names):
+            raise ValueError(f"Duplicate scales: {names}")
+        if self.label_scale is not None and self.label_scale not in names:
+            raise ValueError(f"label_scale {self.label_scale!r} is not one of {names}")
+        return self
+
+    def __call__(self, ds: HARDataset) -> Windows:
+        """Cut the multi-scale windows; their fingerprint derives from the dataset's."""
+        windows = make_multiscale_windows(
+            ds, self.every, self.scales, align=self.align, label=self.label, label_scale=self.label_scale,
+            min_purity=self.min_purity, pad=self.pad,
+        )  # fmt: skip
+        return windows.with_fingerprint(derive(ds.fingerprint, self) if ds.fingerprint else None)
+
+
 def _default_steps() -> list[AnyStep]:
     return [Select(modalities=["acc", "gyro"]), Resample(fs=50)]
 
 
 class Flow(BaseModel):
-    """``steps`` applied in order, then ``window``.
+    """``steps`` applied in order, then ``window`` (fixed-length :class:`Window` or multi-scale :class:`Ticker`).
 
     ``description`` is documentation only: it is not part of any cache key.
     """
@@ -44,7 +94,7 @@ class Flow(BaseModel):
 
     description: str = ""
     steps: list[AnyStep] = Field(default_factory=_default_steps)
-    window: Window = Window()
+    window: Window | Ticker = Window()
 
     def fingerprints(self, source: str) -> list[str]:
         """Cache keys along the flow: the source, the result of each step, then the windows."""

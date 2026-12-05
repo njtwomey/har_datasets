@@ -1,13 +1,13 @@
 """Declarative preprocessing: compose transforms into serialisable, cacheable flows.
 
 * :mod:`~har_datasets.flows.steps`: the steps (``Select``, ``Resample``, ``SeparateGravity``, ``Union``, ...)
-* :mod:`~har_datasets.flows.flow`: ``Flow`` (steps, then ``Window``), with prefix caching
+* :mod:`~har_datasets.flows.flow`: ``Flow`` (steps, then a ``Window`` or a multi-scale ``Ticker``), with prefix caching
 * :mod:`~har_datasets.flows.presets`: named standard flows (``get_flow("standard")``)
 
 The functions they wrap live in :mod:`har_datasets.transforms`.
 """
 
-from har_datasets.flows.flow import Flow, Window
+from har_datasets.flows.flow import Flow, Ticker, Window
 from har_datasets.flows.presets import FLOWS, get_flow
 from har_datasets.flows.steps import (
     AddJerk,
@@ -37,6 +37,7 @@ from har_datasets.flows.steps import (
     VerticalHorizontal,
     concat_channels,
 )
+from har_datasets.transforms.windowing import Scale
 
 __all__ = [
     "FLOWS",
@@ -60,9 +61,11 @@ __all__ = [
     "Relabel",
     "Rename",
     "Resample",
+    "Scale",
     "Select",
     "SeparateGravity",
     "Step",
+    "Ticker",
     "Trim",
     "Union",
     "VerticalHorizontal",

@@ -10,7 +10,10 @@ it was produced (a Merkle chain), not on when or by which flow. Consequences:
 * equal configurations hash equally (pydantic dumps defaults too, so ``Resample(fs=50)`` written two ways
   is the same step);
 * windows and feature matrices extend the same chain (``derive(steps_key, window)``,
-  ``derive(windows_key, feature_set)``).
+  ``derive(windows_key, feature_set)``);
+* with ``Cache(models=True)``, fitted models extend it too: ``derive(data_key, model spec + training subjects)``,
+  so an identical fit on identical data and the same fold is loaded instead of repeated (see
+  :mod:`har_datasets.core.persistence`).
 
 Results of ad-hoc code (calling ``ds.select(...)`` directly, say) carry no fingerprint and are never
 cached, so a stale hit cannot happen. Bump :data:`CACHE_VERSION` when a transform's semantics change.
@@ -24,10 +27,11 @@ from pathlib import Path
 from typing import Literal
 
 import numpy as np
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue
 
 from har_datasets.core.config import cache_dir
 from har_datasets.core.dataset import HARDataset
+from har_datasets.core.persistence import MANIFEST, load_model, save_model
 from har_datasets.core.types import FloatArray
 from har_datasets.core.windows import Windows
 from har_datasets.logging import logger
@@ -67,14 +71,20 @@ class Cache:
             datasets are large and usually quick to recompute), ``"all"`` (every intermediate dataset too) or
             ``"none"`` (memory only).
         memory_items: Number of results kept in memory (0 disables the memory level).
+        models: Also store fitted models (on disk, under ``models/``), and reuse them for identical fits.
     """
 
     def __init__(
-        self, directory: str | Path | None = None, persist: Persist = "windows", memory_items: int = 4
+        self,
+        directory: str | Path | None = None,
+        persist: Persist = "windows",
+        memory_items: int = 4,
+        models: bool = False,
     ) -> None:
         self.directory = Path(directory) if directory is not None else cache_dir() / "flows"
         self.persist = persist
         self.memory_items = memory_items
+        self.models = models
         self.hits = 0
         self.misses = 0
         self._memory: OrderedDict[str, _Entry] = OrderedDict()
@@ -174,6 +184,30 @@ class Cache:
             tmp = path.with_suffix(".tmp.npz")
             np.savez(tmp, F=F, names=np.array(names, dtype=str))
             tmp.replace(path)
+
+    # ------------------------------------------------------------------ models
+
+    def model_path(self, key: str) -> Path:
+        """Directory of the model stored under ``key``."""
+        return self.directory / "models" / key
+
+    def get_model(self, key: str) -> object | None:
+        """The fitted model stored under ``key``, or None (always None unless ``models=True``)."""
+        path = self.model_path(key)
+        model = None
+        if self.models and (path / MANIFEST).exists():
+            try:
+                model = load_model(path)
+            except Exception as exc:
+                logger.warning("Ignoring unreadable cached model {}: {!r}", key, exc)
+        self._count("model", key, model is not None)
+        return model
+
+    def put_model(self, key: str, model: object, meta: dict[str, JsonValue] | None = None) -> Path | None:
+        """Store a fitted model (no-op unless ``models=True``)."""
+        if not self.models:
+            return None
+        return save_model(model, self.model_path(key), meta)
 
     def clear(self, disk: bool = False) -> None:
         """Forget everything in memory, and on disk too if ``disk``."""

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ from typing import Protocol, Self, cast
 
 import numpy as np
 import pandas as pd
+import sklearn
 from joblib import Parallel, delayed
 from numpy.typing import ArrayLike, NDArray
 from pydantic import JsonValue
@@ -25,14 +27,16 @@ from sklearn.model_selection import (
 from sklearn.model_selection._search import BaseSearchCV
 from sklearn.pipeline import Pipeline
 
-from har_datasets.core.cache import Cache
+from har_datasets.core.cache import Cache, derive
 from har_datasets.core.component import Component, to_json_value
+from har_datasets.core.persistence import read_manifest
 from har_datasets.core.types import FloatArray, Split
 from har_datasets.core.windows import Windows
+from har_datasets.evaluation.fold_features import FoldFeatures
 from har_datasets.evaluation.metrics import compute_report
 from har_datasets.evaluation.report import EvaluationReport, FoldReport
-from har_datasets.evaluation.splits import get_splits
-from har_datasets.features.compute import compute_features, is_stateless
+from har_datasets.evaluation.splits import Folds
+from har_datasets.features.compute import ScaleSpecs, compute_features, is_stateless
 from har_datasets.features.spec import PRESETS, FeatureSet
 from har_datasets.logging import logger
 
@@ -64,7 +68,7 @@ def _predict(est: Classifier, X: ArrayLike, classes: list[str]) -> tuple[NDArray
     return np.asarray(est_classes)[raw.argmax(axis=1)], proba
 
 
-@dataclass
+@dataclass(repr=False)
 class Evaluation:
     """The outcome of :func:`fit_evaluate`: a complete typed report plus every out-of-fold prediction.
 
@@ -76,6 +80,16 @@ class Evaluation:
 
     report: EvaluationReport
     predictions: pd.DataFrame
+
+    def __repr__(self) -> str:
+        r = self.report
+        f1, acc = r.across_folds.get("f1_macro"), r.across_folds.get("accuracy")
+        scores = (
+            f", f1_macro={f1.mean:.3f}±{f1.std or 0:.3f}, accuracy={acc.mean:.3f}±{acc.std or 0:.3f}"
+            if f1 is not None and acc is not None and f1.mean is not None and acc.mean is not None
+            else ""
+        )
+        return f"Evaluation({r.strategy!r}, folds={len(r.folds)}, classes={len(r.classes)}{scores})"
 
     @property
     def classes(self) -> tuple[str, ...]:
@@ -112,7 +126,7 @@ class Evaluation:
         """Every overall metric: mean / std / min / max / median over folds, and the pooled value."""
         df = pd.DataFrame({k: s.model_dump() for k, s in self.report.across_folds.items()}).T
         df["pooled"] = pd.Series(self.pooled())
-        return df.rename_axis("metric")
+        return df.astype(float).rename_axis("metric")  # None -> NaN, so the frame is numeric (rounds, plots)
 
     def confusion_matrix(self, normalize: str | None = "true") -> pd.DataFrame:
         """Pooled contingency table (``normalize``: ``"true"``, ``"pred"`` or None for counts)."""
@@ -121,6 +135,23 @@ class Evaluation:
     def per_class(self) -> pd.DataFrame:
         """Pooled per-class metrics."""
         return self.report.pooled.per_class_frame()
+
+    @property
+    def fold_subjects(self) -> Folds:
+        """The folds this evaluation used, to evaluate something else on exactly the same ones."""
+        return Folds.from_report(self.report)
+
+    def model(self, fold: int, cache: Cache) -> Classifier:
+        """The fitted model of fold ``fold``, reloaded from ``cache`` (evaluate with ``cache=Cache(models=True)``).
+
+        Raises:
+            KeyError: If that fold's model was not stored.
+        """
+        key = next((f.model_key for f in self.report.folds if f.fold == fold), None)
+        model = cache.get_model(key) if key is not None else None
+        if model is None:
+            raise KeyError(f"No stored model for fold {fold}; evaluate with cache=Cache(models=True)")
+        return cast("Classifier", model)
 
     def save(self, directory: str | Path) -> Path:
         """Write ``results.json`` (the report) and ``predictions.parquet`` into ``directory``."""
@@ -174,10 +205,36 @@ def _prediction_frame(
     return df
 
 
-def _run_fold(
-    estimator: Classifier, windows: Windows, X: np.ndarray, fold: int, split: Split, classes: list[str]
-) -> tuple[FoldReport, pd.DataFrame]:
-    train, test = split
+def _model_key(data_key: str | None, estimator: Classifier, train_subjects: list[str]) -> str | None:
+    """Cache key of ``estimator`` fitted on these subjects of the data ``data_key`` (None: not cacheable)."""
+    if data_key is None:
+        return None
+    try:
+        spec = Component.from_object(estimator).model_dump_json()
+    except TypeError:
+        logger.debug("{} is not describable as data: its fitted folds are not cached", type(estimator).__name__)
+        return None
+    payload = json.dumps({"model": spec, "train_subjects": train_subjects, "sklearn": sklearn.__version__})
+    return derive(data_key, f"fit|{payload}")
+
+
+def _fit_or_load(
+    estimator: Classifier,
+    windows: Windows,
+    X: np.ndarray,
+    train: np.ndarray,
+    fold: int,
+    cache: Cache | None,
+    data_key: str | None,
+) -> tuple[Classifier, float, str | None]:
+    """The fitted estimator (from the model cache when an identical fit is stored), the fit time and its key."""
+    train_subjects = sorted(np.unique(windows.subjects[train]).tolist())
+    key = _model_key(data_key, estimator, train_subjects) if cache is not None and cache.models else None
+    if key is not None and cache is not None and (stored := cache.get_model(key)) is not None:
+        meta = read_manifest(cache.model_path(key)).get("meta")
+        seconds = meta.get("fit_seconds") if isinstance(meta, dict) else None
+        logger.info("fold {}: fitted model loaded from the cache", fold)
+        return cast("Classifier", stored), float(seconds) if isinstance(seconds, int | float) else 0.0, key
     est = clone(estimator)
     t0 = time.perf_counter()
     if _accepts_groups(est):
@@ -185,6 +242,27 @@ def _run_fold(
         est.fit(X[train], windows.y[train], groups=windows.subjects[train])
     else:
         est.fit(X[train], windows.y[train])
+    seconds = time.perf_counter() - t0
+    if key is not None and cache is not None:
+        cache.put_model(
+            key, est, meta={"dataset": windows.dataset, "data_key": data_key, "fold": fold,
+                            "train_subjects": list(train_subjects), "fit_seconds": seconds},
+        )  # fmt: skip
+    return est, seconds, key
+
+
+def _run_fold(
+    estimator: Classifier,
+    windows: Windows,
+    X: np.ndarray,
+    fold: int,
+    split: Split,
+    classes: list[str],
+    cache: Cache | None = None,
+    data_key: str | None = None,
+) -> tuple[FoldReport, pd.DataFrame]:
+    train, test = split
+    est, fit_seconds, key = _fit_or_load(estimator, windows, X, train, fold, cache, data_key)
     t1 = time.perf_counter()
     pred, proba = _predict(est, X[test], classes)
     t2 = time.perf_counter()
@@ -194,13 +272,13 @@ def _run_fold(
     o = report.overall
     logger.info(
         "fold {} (test={}): n_train={} n_test={} acc={:.3f} f1_macro={:.3f} fit={:.1f}s{}",
-        fold, ",".join(test_subjects), len(train), len(test), o.accuracy, o.f1.macro or float("nan"), t1 - t0,
+        fold, ",".join(test_subjects), len(train), len(test), o.accuracy, o.f1.macro or float("nan"), fit_seconds,
         f" best={best_params}" if best_params else "",
     )  # fmt: skip
     fold_report = FoldReport(
         fold=fold, train_subjects=sorted(np.unique(windows.subjects[train]).tolist()), test_subjects=test_subjects,
-        n_train=len(train), n_test=len(test), fit_seconds=t1 - t0, predict_seconds=t2 - t1,
-        best_params=best_params, best_inner_score=best_score, report=report,
+        n_train=len(train), n_test=len(test), fit_seconds=fit_seconds, predict_seconds=t2 - t1,
+        best_params=best_params, best_inner_score=best_score, model_key=key, report=report,
     )  # fmt: skip
     return fold_report, _prediction_frame(windows, test, pred, proba, classes, fold)
 
@@ -220,11 +298,20 @@ def _finish(strategy: str, classes: list[str], results: Sequence[tuple[FoldRepor
 
 
 type ParamGrid = Mapping[str, Sequence[object]] | Sequence[Mapping[str, Sequence[object]]]
-#: what ``features=`` accepts: a preset name, a FeatureSet, a Component, a transformer, or a precomputed matrix
-type FeatureSpec = str | FeatureSet | Component | TransformerMixin | np.ndarray
+#: what ``features=`` accepts: a preset name, a FeatureSet, a Component, a transformer, a precomputed matrix, or
+#: (for multi-scale windows) a mapping from time scale to a preset name / FeatureSet / Component
+type FeatureSpec = (
+    str | FeatureSet | Component | TransformerMixin | np.ndarray | Mapping[str, str | FeatureSet | Component]
+)
 
 
 def _as_transformer(features: str | FeatureSet | Component | TransformerMixin, windows: Windows) -> TransformerMixin:
+    if windows.views:
+        logger.warning(
+            "Per-fold features see only the {} scale of multi-scale windows (X); use stateless features "
+            "(computed per scale) or windows.view(...) for the others",
+            windows.scale,
+        )
     names = list(windows.channel_names)
     if isinstance(features, str):
         features = PRESETS[features]
@@ -243,8 +330,8 @@ def _precompute(windows: Windows, features: FeatureSpec | None, cache: Cache | N
         if len(features) != len(windows):
             raise ValueError(f"features has {len(features)} rows but there are {len(windows)} windows")
         return features
-    spec: str | FeatureSet | Component | None
-    if isinstance(features, str | FeatureSet | Component):
+    spec: ScaleSpecs | None
+    if isinstance(features, str | FeatureSet | Component | Mapping):
         spec = features
     elif is_stateless(features):
         try:
@@ -258,6 +345,24 @@ def _precompute(windows: Windows, features: FeatureSpec | None, cache: Cache | N
     except ValueError:  # e.g. a Component building a fitted / stateful transformer
         return None
     return F
+
+
+def _data_key(windows: Windows, features: FeatureSpec | None, F: np.ndarray | None) -> str | None:
+    """Provenance of what the model is fitted on: the windows, or their features (None if unknown)."""
+    fp = windows.fingerprint
+    if fp is None or isinstance(features, np.ndarray):
+        return None
+    if F is None or features is None:  # the model (or a per-fold pipeline, part of its spec) sees windows.X
+        return fp
+    if isinstance(features, str | FeatureSet | Component):
+        return derive(fp, PRESETS[features] if isinstance(features, str) else features)
+    if isinstance(features, Mapping):
+        specs = {k: (PRESETS[v] if isinstance(v, str) else v).model_dump_json() for k, v in sorted(features.items())}
+        return derive(fp, json.dumps(specs))
+    try:
+        return derive(fp, Component.from_object(features))
+    except TypeError:
+        return None
 
 
 def _assemble(
@@ -290,8 +395,8 @@ def fit_evaluate(
     windows: Windows,
     model: Classifier,
     *,
-    features: FeatureSpec | None = None,
-    strategy: str | list[Split] = "loso",
+    features: FeatureSpec | FoldFeatures | None = None,
+    strategy: str | Folds | list[Split] | None = None,
     grid_search: ParamGrid | None = None,
     inner_splits: int = 3,
     n_iter: int | None = None,
@@ -322,9 +427,14 @@ def fit_evaluate(
             :class:`~har_datasets.features.FeatureSet`, a :class:`~har_datasets.core.component.Component`, a
             transformer instance, or a precomputed ``(n_windows, n_features)`` matrix. Stateless extractors (all
             of :mod:`har_datasets.features`) are computed once for all windows and reused by every fold and grid
-            candidate; anything else is fitted inside each training fold.
-        strategy: Evaluation strategy (``"loso"``, ``"kfold-5"``, ``"predefined"``, ``"holdout"``, see
-            :func:`~har_datasets.evaluation.splits.get_splits`) or explicit splits.
+            candidate; anything else is fitted inside each training fold. Learned features fitted once per fold
+            by :func:`~har_datasets.evaluation.fit_features` are used as they are, fold by fold, and only on the
+            folds they were fitted for.
+        strategy: Evaluation strategy (default: the folds of learned ``features``, else ``"loso"``), as a name
+            (``"loso"``, ``"kfold-5"``, ``"predefined"``, ``"holdout"``, see
+            :meth:`~har_datasets.evaluation.splits.Folds.make`), a :class:`~har_datasets.evaluation.splits.Folds`
+            (fixed folds, e.g. shared by several experiments or taken from an earlier evaluation's
+            ``fold_subjects``), or explicit ``(train_idx, test_idx)`` splits.
         grid_search: Parameter grid for ``model`` (its own parameter names, e.g. ``{"alpha": [...]}``; a list of
             grids is also accepted). Tuned within every outer training fold by subject-wise inner CV; the chosen
             parameters are recorded per fold. Use ``features__<param>`` to tune a per-fold feature transformer.
@@ -332,26 +442,53 @@ def fit_evaluate(
         n_iter: Sample this many candidates (randomised search) instead of trying the whole grid.
         scoring: Inner selection metric (a scikit-learn scorer name).
         n_jobs: Outer folds run in parallel (joblib semantics).
-        cache: Cache for computed features (keyed on the windows' flow fingerprint).
+        cache: Cache for computed features (keyed on the windows' flow fingerprint). With
+            ``Cache(models=True)`` each fold's fitted model is stored too (keyed by data, features, model and
+            training subjects): repeating an identical fit loads it instead, and :meth:`Evaluation.model` reloads it.
 
     Returns:
         The :class:`Evaluation`: a typed report of every metric, plus every out-of-fold prediction.
     """
-    F = _precompute(windows, features, cache)
-    per_fold = None if F is not None or features is None or isinstance(features, np.ndarray) else features
+    learned = features if isinstance(features, FoldFeatures) else None
+    if learned is not None:
+        learned.check(windows)
+    F = None if learned is not None else _precompute(windows, features, cache)
+    if features is None and windows.views:
+        logger.warning("Without features= the model sees only the {} scale of multi-scale windows", windows.scale)
+    if F is None and isinstance(features, Mapping):
+        raise ValueError("A per-scale features mapping must contain stateless feature specs only")
+    per_fold = (
+        None if learned is not None or F is not None or features is None or isinstance(features, np.ndarray)
+        else features
+    )  # fmt: skip
     transformer = None if per_fold is None else _as_transformer(per_fold, windows)
     estimator = _assemble(model, transformer, grid_search, inner_splits, n_iter, scoring)
-    splits = get_splits(windows, strategy) if isinstance(strategy, str) else strategy
+    if strategy is None:
+        strategy = learned.folds if learned is not None else "loso"
+    if isinstance(strategy, str | Folds):
+        folds = Folds.make(windows, strategy) if isinstance(strategy, str) else strategy
+        if learned is not None:
+            learned.check(windows, folds)
+        splits, name = folds.indexed_splits(windows), folds.strategy
+    elif learned is not None:
+        raise ValueError("Learned features need Folds (their own, by default), not explicit splits")
+    else:
+        splits, name = list(enumerate(strategy)), "custom"
     logger.info(
         "Evaluating {} on {} ({} folds{}{})", type(model).__name__, windows, len(splits),
         ", precomputed features" if F is not None else "", ", grid search" if grid_search is not None else "",
     )  # fmt: skip
     classes = sorted(set(windows.y.tolist()))
     X = windows.X if F is None else F
+    data_key = learned.key if learned is not None else _data_key(windows, features, F)
+
+    def inputs(fold: int) -> np.ndarray:
+        return learned.matrix(fold, windows) if learned is not None else X
+
     results: list[tuple[FoldReport, pd.DataFrame]] = Parallel(n_jobs=n_jobs)(
-        delayed(_run_fold)(estimator, windows, X, i, s, classes) for i, s in enumerate(splits)
+        delayed(_run_fold)(estimator, windows, inputs(i), i, s, classes, cache, data_key) for i, s in splits
     )
-    return _finish(strategy if isinstance(strategy, str) else "custom", classes, results)
+    return _finish(name, classes, results)
 
 
 def fit_evaluate_transfer(

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -15,6 +16,22 @@ from har_datasets.core.types import Float32Array, FloatArray, IntArray, StrArray
 
 
 @dataclass(frozen=True, eq=False)
+class View:
+    """One extra time scale of a set of :class:`Windows` (row ``i`` is the same tick as ``Windows.X[i]``).
+
+    Attributes:
+        X: ``(n_windows, n_channels, n_timesteps)`` float32 at this scale's own length and sampling rate.
+        fs: Sampling rate of ``X`` (long scales are often decimated).
+        offset: Start of this scale's windows relative to ``Windows.start``, in seconds (negative when the
+            scale reaches further into the past, as end-aligned context windows do).
+    """
+
+    X: Float32Array
+    fs: float
+    offset: float = 0.0
+
+
+@dataclass(frozen=True, eq=False)
 class Windows:
     """Windowed data.
 
@@ -22,6 +39,11 @@ class Windows:
     * ``y``: ``(n_windows,)`` string labels
     * ``subjects`` / ``sessions`` / ``start``: provenance of each window (``start`` in seconds)
     * ``groups``: alias of ``subjects``, pass it to scikit-learn group-aware splitters
+
+    Multi-scale windows (from a :class:`~har_datasets.flows.Ticker`) carry several time scales of the same
+    ticks: ``X`` is the scale named ``scale`` (the one labels are computed on) and ``views`` holds the
+    others, row-aligned with ``X``. :meth:`view` turns any scale into plain windows, so everything that
+    accepts windows accepts each scale.
     """
 
     X: Float32Array
@@ -35,6 +57,10 @@ class Windows:
     classes: tuple[str, ...]
     dataset: str
     splits: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    #: name of the time scale of ``X`` (``""`` for plain windows, e.g. ``"1s"`` for multi-scale ones)
+    scale: str = ""
+    #: the other time scales of the same rows, by name (empty for plain windows)
+    views: Mapping[str, View] = field(default_factory=dict)
     #: provenance hash (see :mod:`har_datasets.core.cache`); subsets and copies do not inherit it
     fingerprint: str | None = field(default=None, init=False, compare=False, repr=False)
 
@@ -49,8 +75,7 @@ class Windows:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp.npz")
-        np.savez(
-            tmp,
+        arrays: dict[str, Any] = dict(
             X=self.X,
             y=self.y,
             subjects=self.subjects,
@@ -64,7 +89,13 @@ class Windows:
             split_names=np.array(list(self.splits), dtype=str),
             split_values=np.array([",".join(v) for v in self.splits.values()], dtype=str),
             fingerprint=np.array(self.fingerprint or ""),
+            scale=np.array(self.scale),
+            view_names=np.array(list(self.views), dtype=str),
+            view_fs=np.array([v.fs for v in self.views.values()], dtype=np.float64),
+            view_offsets=np.array([v.offset for v in self.views.values()], dtype=np.float64),
+            **{f"view_{i}": v.X for i, v in enumerate(self.views.values())},
         )
+        np.savez(tmp, **arrays)
         tmp.replace(path)
         return path
 
@@ -86,6 +117,15 @@ class Windows:
                 splits={
                     str(k): tuple(str(v).split(",")) for k, v in zip(z["split_names"], z["split_values"], strict=True)
                 },
+                scale=str(z["scale"]) if "scale" in z else "",
+                views={
+                    str(name): View(X=z[f"view_{i}"], fs=float(fs), offset=float(offset))
+                    for i, (name, fs, offset) in enumerate(
+                        zip(z["view_names"], z["view_fs"], z["view_offsets"], strict=True)
+                    )
+                }
+                if "view_names" in z
+                else {},
             )
             fingerprint = str(z["fingerprint"]) if "fingerprint" in z else ""
         return w.with_fingerprint(fingerprint or None)
@@ -105,6 +145,38 @@ class Windows:
         """Window length in samples."""
         return int(self.X.shape[2])
 
+    @property
+    def scales(self) -> tuple[str, ...]:
+        """Names of every time scale: ``scale`` (that of ``X``) first, then the extra ``views``."""
+        return (self.scale, *self.views)
+
+    def view(self, name: str) -> Windows:
+        """The windows of one time scale as plain windows (same rows, labels and subjects; no extra views).
+
+        Args:
+            name: One of :attr:`scales`.
+
+        Returns:
+            Single-scale windows. A fingerprinted input gives a fingerprinted view, so per-scale features cache.
+
+        Raises:
+            KeyError: If there is no such scale.
+        """
+        if name == self.scale:
+            if not self.views:
+                return self
+            out = replace(self, views={})
+        elif name in self.views:
+            v = self.views[name]
+            out = replace(self, X=v.X, fs=v.fs, start=self.start + v.offset, scale=name, views={})
+        else:
+            raise KeyError(f"No time scale {name!r}; available: {list(self.scales)}")
+        if self.fingerprint is None:
+            return out
+        from har_datasets.core.cache import derive
+
+        return out.with_fingerprint(derive(self.fingerprint, f"view:{name}"))
+
     def __len__(self) -> int:
         return int(self.X.shape[0])
 
@@ -122,12 +194,18 @@ class Windows:
             classes=self.classes,
             dataset=self.dataset,
             splits=self.splits,
+            scale=self.scale,
+            views={k: View(X=v.X[idx], fs=v.fs, offset=v.offset) for k, v in self.views.items()},
         )
 
     def __repr__(self) -> str:
+        scales = ""
+        if self.views:
+            shapes = {self.scale: self.X.shape[1:], **{k: v.X.shape[1:] for k, v in self.views.items()}}
+            scales = ", scales={" + ", ".join(f"{k!r}: {s}" for k, s in shapes.items()) + "}"
         return (
             f"Windows({self.dataset!r}, X={self.X.shape}, classes={len(np.unique(self.y))}, "
-            f"subjects={len(np.unique(self.subjects))}, fs={self.fs:g}Hz)"
+            f"subjects={len(np.unique(self.subjects))}, fs={self.fs:g}Hz{scales})"
         )
 
     def class_counts(self) -> pd.Series:

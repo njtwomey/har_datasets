@@ -46,3 +46,39 @@ def test_without_probabilities(windows):
 def test_transfer(windows):
     ev = hd.fit_evaluate_transfer(windows, windows, RandomForestClassifier(n_estimators=5), features="statistical")
     assert ev.report.strategy == "transfer" and ev.report.folds[0].train_dataset == windows.dataset
+
+
+def test_multiscale_windows_with_per_scale_features(dataset):
+    from har_datasets.transforms import make_multiscale_windows
+
+    w = make_multiscale_windows(dataset, 1.0, [1, 4])
+    model = RandomForestClassifier(n_estimators=10, random_state=0)
+    ev = hd.fit_evaluate(w, model, features={"1s": "statistical", "4s": "spectral"}, strategy="kfold-2")
+    assert ev.report.pooled.overall.n_samples == len(w)
+    assert ev.report.pooled.overall.accuracy > 0.5
+
+
+def test_fixed_folds_and_cached_models(dataset, tmp_path):
+    from har_datasets.core.cache import Cache
+    from har_datasets.evaluation import Folds
+    from har_datasets.flows import Flow, Resample, Window
+
+    windows = Flow(steps=[Resample(fs=25)], window=Window(size=2, step=1))(dataset.with_fingerprint("src"))
+    folds = Folds.make(dataset, "kfold-2")
+    cache = Cache(tmp_path / "cache", models=True)
+    model = RandomForestClassifier(n_estimators=10, random_state=0)
+    first = hd.fit_evaluate(windows, model, features="statistical", strategy=folds, cache=cache)
+    assert first.fold_subjects == folds
+    assert all(f.model_key for f in first.report.folds)
+    hits = cache.hits
+    again = hd.fit_evaluate(windows, model, features="statistical", strategy=first.fold_subjects, cache=cache)
+    assert cache.hits >= hits + 2  # both folds' models loaded, not refitted
+    assert again.predictions["y_pred"].tolist() == first.predictions["y_pred"].tolist()
+    other = hd.fit_evaluate(windows, RandomForestClassifier(n_estimators=5), features="statistical",
+                            strategy=folds, cache=cache)  # fmt: skip
+    assert {f.model_key for f in other.report.folds}.isdisjoint({f.model_key for f in first.report.folds})
+    reloaded = first.model(0, cache)
+    test = first.predictions["fold"] == 0
+    F, _ = hd.features.compute_features(windows, "statistical")
+    idx = first.predictions.loc[test, "index"].to_numpy()
+    assert reloaded.predict(F[idx]).tolist() == first.predictions.loc[test, "y_pred"].tolist()

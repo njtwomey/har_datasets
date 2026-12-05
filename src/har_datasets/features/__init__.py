@@ -15,6 +15,7 @@ Each module is one family of features; every extractor maps ``(n_windows, n_chan
 * :mod:`~har_datasets.features.complexity`: Hjorth parameters, permutation entropy, fractal dimensions
 * :mod:`~har_datasets.features.correlation`: cross-channel correlation
 * :mod:`~har_datasets.features.ecdf`, :mod:`~har_datasets.features.raw`: ECDF and raw representations
+* :mod:`~har_datasets.features.learned`: learned (stateful, fitted per fold) features such as sparse coding
 * :mod:`~har_datasets.features.spec`: declarative feature sets (``FeatureSet``) and named presets
 * :mod:`~har_datasets.features.compute`: feature matrices for whole window sets, cached by provenance
 """
@@ -27,6 +28,7 @@ from har_datasets.features.correlation import CorrelationFeatures
 from har_datasets.features.ecdf import ECDFFeatures
 from har_datasets.features.emd import EMDFeatures
 from har_datasets.features.filterbank import CepstralFeatures, FilterBankFeatures
+from har_datasets.features.learned import SparseCodingFeatures
 from har_datasets.features.norms import NormFeatures, SensorNormFeatures
 from har_datasets.features.peaks import PeakFeatures
 from har_datasets.features.presets import FEATURE_SETS, make_features
@@ -56,6 +58,7 @@ __all__ = [
     "PeakFeatures",
     "PerChannelFeatures",
     "SensorNormFeatures",
+    "SparseCodingFeatures",
     "SpectralFeatures",
     "StatisticalFeatures",
     "TemporalFeatures",

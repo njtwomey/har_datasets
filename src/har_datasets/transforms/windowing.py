@@ -1,13 +1,27 @@
-"""Segment continuous sessions into fixed-length windows."""
+"""Segment continuous sessions into windows.
+
+Fixed-length windows come from :func:`make_windows`, multi-scale windows on a ticker from
+:func:`make_multiscale_windows`.
+"""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from dataclasses import dataclass
+from fractions import Fraction
+from typing import Literal
+
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
+from pydantic import BaseModel, ConfigDict, Field
+from scipy.signal import resample_poly
 
 from har_datasets.core.dataset import UNLABELLED, HARDataset
-from har_datasets.core.windows import Windows
+from har_datasets.core.types import IntArray
+from har_datasets.core.windows import View, Windows
 from har_datasets.logging import logger
+
+type Align = Literal["end", "center", "start"]
 
 
 def make_windows(
@@ -79,4 +93,196 @@ def make_windows(
         classes=dataset.classes,
         dataset=dataset.name,
         splits=dataset.splits,
+    )
+
+
+class Scale(BaseModel):
+    """One time scale of multi-scale windows: a window length and, optionally, its own sampling rate.
+
+    Long context windows rarely need the full rate: ``Scale(size=20, fs=10)`` keeps 200 samples instead of 1000
+    at 50 Hz (the signal is low-pass filtered and decimated, as in :func:`~har_datasets.transforms.resample`).
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    size: float = Field(gt=0, description="Window length in seconds")
+    fs: float | None = Field(None, gt=0, description="Sampling rate of this scale (default: the dataset's)")
+
+    @property
+    def name(self) -> str:
+        """``"<size>s"``, e.g. ``"20s"``."""
+        return f"{self.size:g}s"
+
+
+def _first_index(anchor: IntArray, length: int, align: Align) -> IntArray:
+    """Index of the first sample of each window of ``length`` samples anchored at sample ``anchor``."""
+    if align == "end":  # the window ends at (and includes) the anchor: only the past
+        return anchor - length + 1
+    if align == "center":
+        return anchor - length // 2
+    return anchor
+
+
+def _resample_session(data: np.ndarray, fs_in: float, fs_out: float) -> np.ndarray:
+    if fs_out == fs_in:
+        return data
+    ratio = (Fraction(str(fs_out)) / Fraction(str(fs_in))).limit_denominator(1000)
+    out = resample_poly(data.astype(np.float64), ratio.numerator, ratio.denominator, axis=0, padtype="line")
+    return np.asarray(out, dtype=np.float32)
+
+
+def _gather(data: np.ndarray, first: IntArray, length: int, pad: bool, fill: float | None = None) -> np.ndarray:
+    """``data[first[i] : first[i] + length]`` for every i, stacked (as ``(n, channels, length)`` for 2D data).
+
+    With ``pad``, windows may overhang the session: missing samples repeat the edge value (or are ``fill``).
+    """
+    if pad:
+        widths = [(length, length)] + [(0, 0)] * (data.ndim - 1)
+        if fill is None:
+            data = np.pad(data, widths, mode="edge")
+        else:
+            data = np.pad(data, widths, mode="constant", constant_values=fill)
+        first = first + length
+    return np.asarray(sliding_window_view(data, length, axis=0)[first])
+
+
+@dataclass(frozen=True)
+class _Plan:
+    """Resolved scales: names, rates and lengths (in samples), and which one labels the ticks."""
+
+    names: list[str]
+    rates: list[float]
+    lengths: list[int]
+    primary: int
+    label_len: int
+
+
+def _plan(dataset: HARDataset, scales: Sequence[Scale | float], label_scale: str | None) -> _Plan:
+    specs = [s if isinstance(s, Scale) else Scale(size=float(s)) for s in scales]
+    names = [s.name for s in specs]
+    if not specs or len(set(names)) != len(names):
+        raise ValueError(f"Scales must be non-empty and distinct, got {names}")
+    if label_scale is not None and label_scale not in names:
+        raise ValueError(f"label_scale {label_scale!r} is not one of {names}")
+    primary = min(range(len(specs)), key=lambda j: specs[j].size) if label_scale is None else names.index(label_scale)
+    rates = [s.fs or dataset.fs for s in specs]
+    lengths = [round(s.size * f) for s, f in zip(specs, rates, strict=True)]
+    if min(lengths) < 1:
+        raise ValueError(f"Scales {names} include one shorter than a sample")
+    return _Plan(names, rates, lengths, primary, round(specs[primary].size * dataset.fs))
+
+
+def _label_ticks(
+    labels: np.ndarray, anchor: IntArray, first: IntArray, length: int, n_classes: int, label: str, pad: bool
+) -> tuple[IntArray, np.ndarray]:
+    """Label code (0 == unlabelled, else class index + 1) and purity of every tick's label window."""
+    lab = _gather(labels.astype(np.int64) + 1, first, length, pad, fill=0)
+    counts = np.stack([(lab == k).sum(axis=1) for k in range(n_classes + 1)], axis=1)
+    codes = counts.argmax(axis=1) if label == "mode" else labels[anchor].astype(np.int64) + 1
+    return codes, counts[np.arange(len(lab)), codes] / length
+
+
+def make_multiscale_windows(
+    dataset: HARDataset,
+    every: float,
+    scales: Sequence[Scale | float],
+    *,
+    align: Align = "end",
+    label: Literal["mode", "anchor"] = "mode",
+    label_scale: str | None = None,
+    min_purity: float = 0.0,
+    pad: bool = False,
+    keep_unlabelled: bool = False,
+) -> Windows:
+    """Windows of several lengths anchored to a common ticker.
+
+    A tick fires every ``every`` seconds from the start of each session. At every tick, one window per scale is
+    cut, all anchored at the tick: with ``align="end"`` (default) each window ends at the tick, so a 1 s, a 5 s
+    and a 20 s window see the last second, the last five and the last twenty: fast and slow context for the
+    same moment, using only the past. ``"center"`` centres them on the tick, ``"start"`` starts them there.
+
+    The label of a tick comes from the window of ``label_scale`` (default: the shortest scale): its most frequent
+    sample label (``label="mode"``) or the label at the tick itself (``"anchor"``). That scale becomes ``X`` of
+    the result; the others are its ``views`` (see :class:`~har_datasets.core.windows.Windows`).
+
+    Args:
+        dataset: Input sessions.
+        every: Tick period in seconds (the stride between consecutive rows).
+        scales: Window lengths in seconds, or :class:`Scale` objects to also set a per-scale sampling rate.
+        align: Where windows sit relative to their tick.
+        label: How a tick is labelled from its label window.
+        label_scale: Name (``"5s"``) of the scale whose window gives the label; default the shortest.
+        min_purity: Drop ticks whose label covers less than this fraction of the label window.
+        pad: Keep ticks whose windows overhang the session (repeating its edge values) instead of dropping them,
+            e.g. the first 20 s of every session for an end-aligned 20 s scale.
+        keep_unlabelled: Keep unlabelled ticks (their label is then ``""``).
+
+    Returns:
+        Multi-scale windows, one row per kept tick.
+
+    Raises:
+        ValueError: On empty, duplicate or too short scales, an unknown ``label_scale``, or if no tick is kept.
+    """
+    if label not in {"mode", "anchor"}:
+        raise ValueError("label must be 'mode' or 'anchor'")
+    plan = _plan(dataset, scales, label_scale)
+    p = plan.primary
+    Xs: list[list[np.ndarray]] = [[] for _ in plan.names]
+    codes, purity, subj, sess, start = [], [], [], [], []
+    offsets = np.zeros(len(plan.names))
+    for i, s in enumerate(dataset.sessions):
+        ticks = np.arange(int(np.floor((len(s) - 1) / dataset.fs / every + 1e-9)) + 1) * every
+        anchor = np.round(ticks * dataset.fs).astype(np.int64)
+        resampled = {f: _resample_session(s.data, dataset.fs, f) for f in set(plan.rates)}
+        firsts = [_first_index(anchor, plan.label_len, align)]  # the label window, then one per scale
+        bounds = [len(s)]
+        for f, length in zip(plan.rates, plan.lengths, strict=True):
+            firsts.append(_first_index(np.round(ticks * f).astype(np.int64), length, align))
+            bounds.append(len(resampled[f]))
+        valid = np.ones(len(ticks), dtype=bool)
+        if not pad:
+            for first, length, bound in zip(firsts, [plan.label_len, *plan.lengths], bounds, strict=True):
+                valid &= (first >= 0) & (first + length <= bound)
+        idx = np.flatnonzero(valid)
+        tick_codes, tick_purity = _label_ticks(
+            s.labels, anchor[idx], firsts[0][idx], plan.label_len, len(dataset.classes), label, pad
+        )
+        keep = (tick_purity >= min_purity) & (keep_unlabelled | (tick_codes != 0))
+        kept = idx[keep]
+        if len(kept) == 0:
+            continue
+        t0 = firsts[p + 1][kept] / plan.rates[p]
+        for j, (f, length) in enumerate(zip(plan.rates, plan.lengths, strict=True)):
+            Xs[j].append(_gather(resampled[f], firsts[j + 1][kept], length, pad))
+            offsets[j] += (firsts[j + 1][kept] / f - t0).sum()
+        codes.append(tick_codes[keep] - 1)
+        purity.append(tick_purity[keep])
+        subj.append(np.full(len(kept), s.subject, dtype=object))
+        sess.append(np.full(len(kept), i, dtype=np.int32))
+        start.append(t0)
+
+    n = sum(len(c) for c in codes)
+    if n == 0:
+        raise ValueError(f"No tick of {dataset.name} has complete, labelled windows at scales {plan.names}")
+    logger.debug("{}: {} ticks every {}s, windows {} ({}-aligned)", dataset.name, n, every, plan.names, align)
+    stacked = [np.ascontiguousarray(np.concatenate(x, axis=0), dtype=np.float32) for x in Xs]
+    class_names = np.array(["", *dataset.classes], dtype=object)
+    return Windows(
+        X=stacked[p],
+        y=class_names[np.concatenate(codes) + 1].astype(str),
+        subjects=np.concatenate(subj).astype(str),
+        sessions=np.concatenate(sess),
+        start=np.concatenate(start),
+        purity=np.concatenate(purity),
+        fs=plan.rates[p],
+        channels=dataset.channels,
+        classes=dataset.classes,
+        dataset=dataset.name,
+        splits=dataset.splits,
+        scale=plan.names[p],
+        views={
+            name: View(X=stacked[j], fs=plan.rates[j], offset=float(offsets[j] / n))
+            for j, name in enumerate(plan.names)
+            if j != p
+        },
     )

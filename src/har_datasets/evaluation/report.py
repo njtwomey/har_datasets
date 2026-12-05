@@ -203,6 +203,8 @@ class FoldReport(_Model):
     test_dataset: str | None = None
     best_params: dict[str, JsonValue] | None = None
     best_inner_score: float | None = None
+    #: cache key of the fitted model (``Cache(models=True)``), to reload it with ``cache.get_model(model_key)``
+    model_key: str | None = None
     report: Report
 
 

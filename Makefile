@@ -3,7 +3,7 @@
 UV ?= uv
 SRC := src tests scripts
 
-.PHONY: help install format lint typecheck test test-fast test-network docs docs-check check prepare bench-smoke bench report clean
+.PHONY: help install format lint typecheck test test-fast test-network docs docs-check check prepare bench-smoke bench report notebooks clean
 
 help: ## Show this help
 	@awk 'BEGIN {FS = ":.*##"} /^[a-zA-Z_-]+:.*##/ {printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -50,6 +50,10 @@ bench: ## The standard benchmark suite (long)
 
 report: ## Summarise benchmark results
 	$(UV) run python -m benchmark report --markdown docs/benchmarks.md
+
+notebooks: ## Run the tutorial notebooks and save their outputs in place
+	$(UV) run --group notebooks jupyter nbconvert --to notebook --execute --inplace \
+		--ExecutePreprocessor.record_timing=False notebooks/*.ipynb
 
 clean: ## Remove caches and build artefacts (not downloaded data)
 	rm -rf .pytest_cache .ruff_cache .mypy_cache dist build

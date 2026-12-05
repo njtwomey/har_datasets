@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from har_datasets.flows.flow import Flow, Window
+from har_datasets.flows.flow import Flow, Ticker, Window
 from har_datasets.flows.steps import AddMagnitude, Relabel, Resample, Select, SeparateGravity
+from har_datasets.transforms.windowing import Scale
 
 _STANDARD_WINDOW = Window(size=2.56, step=1.28)
 
@@ -38,6 +39,14 @@ FLOWS: dict[str, Flow] = {
         description="As 'standard', with activities mapped to their coarse groups (for cross-dataset work).",
         steps=[Select(modalities=["acc", "gyro"]), Resample(fs=50), Relabel(mapping="coarse")],
         window=_STANDARD_WINDOW,
+    ),
+    "multiscale": Flow(
+        description=(
+            "Accelerometer + gyroscope at 50 Hz on a 1 s ticker: at every tick the last 1 s and 5 s (50 Hz) and "
+            "the last 20 s (decimated to 10 Hz), labelled by the 1 s window."
+        ),
+        steps=[Select(modalities=["acc", "gyro"]), Resample(fs=50)],
+        window=Ticker(every=1.0, scales=[Scale(size=1.0), Scale(size=5.0), Scale(size=20.0, fs=10.0)]),
     ),
     "free_living": Flow(
         description="Accelerometer at 30 Hz with 10 s non-overlapping windows (wrist / free-living convention).",

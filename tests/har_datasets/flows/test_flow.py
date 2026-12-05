@@ -66,3 +66,27 @@ def test_union_step_and_magnitude_order(dataset):
     modalities = {c.modality for c in w.channels}
     assert modalities == {"gyro", "acc_body", "acc_grav"}
     assert any(c.axis == "norm1" for c in w.channels)
+
+
+def test_ticker_in_flow_roundtrip_and_cache(dataset, tmp_path):
+    from har_datasets.core.cache import Cache
+
+    flow = F.Flow(
+        steps=[F.Select(modalities=["acc"]), F.Resample(fs=25)],
+        window=F.Ticker(every=1.0, scales=[1, 4, F.Scale(size=8, fs=5)]),
+    )
+    again = F.Flow.model_validate_json(flow.model_dump_json())
+    assert again == flow
+    assert isinstance(again.window, F.Ticker)
+    assert again.window.scales[1] == F.Scale(size=4)
+    # plain Window configs still validate as Window, with unchanged cache keys
+    assert isinstance(F.Flow.model_validate({"window": {"size": 2, "step": 1}}).window, F.Window)
+    cache = Cache(tmp_path / "cache")
+    fp = dataset.with_fingerprint("src")
+    w = flow(fp, cache=cache)
+    assert w.scales == ("1s", "4s", "8s") and w.views["8s"].X.shape[2] == 40
+    hit = flow(fp, cache=Cache(tmp_path / "cache"))
+    assert hit.fingerprint == w.fingerprint
+    np.testing.assert_array_equal(hit.views["8s"].X, w.views["8s"].X)
+    with pytest.raises(ValueError, match="label_scale"):
+        F.Ticker(every=1, scales=[1, 2], label_scale="5s")

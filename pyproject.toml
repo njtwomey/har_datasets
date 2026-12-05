@@ -32,6 +32,9 @@ torch = [
     "lightning>=2.6.6",
     "torch>=2.3",
 ]
+viz = [
+    "matplotlib>=3.10",
+]
 
 [project.scripts]
 har = "har_datasets.cli:app"
@@ -46,6 +49,11 @@ dev = [
     "ruff>=0.8",
     "mypy>=1.13",
     "pandas-stubs>=2.2",
+]
+notebooks = [
+    "ipykernel>=7.4.0",
+    "matplotlib>=3.11.2",
+    "nbconvert>=7.17.2",
 ]
 
 [build-system]
