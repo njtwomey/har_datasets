@@ -1,23 +1,116 @@
-[tool.black]
-line-length = 120
-target-version = ['py38']
-include = '\.pyi?$'
-exclude = '''
+[project]
+name = "har-datasets"
+version = "0.2.0.dev0"
+description = "Standardised wearable human activity recognition (HAR) datasets, preprocessing and benchmarks."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Niall Twomey" }]
+requires-python = ">=3.12"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "numpy>=1.26",
+    "pandas>=2.2",
+    "pyarrow>=15",
+    "scipy>=1.12",
+    "scikit-learn>=1.5",
+    "pydantic>=2.6",
+    "pooch>=1.8",
+    "tqdm>=4.66",
+    "loguru>=0.8.0",
+    "pydantic-settings>=2.16.4",
+    "pywavelets>=1.10.0",
+    "emd-signal>=1.10.16",
+]
 
-(
-  /(
-      \.eggs         # exclude a few common directories in the
-    | \.git          # root of the project
-    | \.hg
-    | \.mypy_cache
-    | \.tox
-    | \.venv
-    | _build
-    | buck-out
-    | build
-    | dist
-  )/
-  | foo.py           # also separately exclude a file named foo.py in
-                     # the root of the project
-)
-'''
+[project.optional-dependencies]
+torch = [
+    "lightning>=2.6.6",
+    "torch>=2.3",
+]
+
+[project.scripts]
+har = "har_datasets.cli:app"
+
+[project.urls]
+Repository = "https://github.com/njtwomey/har_datasets"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-cov>=5",
+    "ruff>=0.8",
+    "mypy>=1.13",
+    "pandas-stubs>=2.2",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build]
+# benchmark/ and demo/ live in src/ and are importable in the dev environment, but only
+# har_datasets is shipped in the wheel.
+dev-mode-dirs = ["src"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/har_datasets"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W", "F", "I", "B", "UP", "N", "D", "ANN", "NPY", "RUF", "SIM", "PTH", "PL", "PERF", "C4", "PIE", "RET", "TC",
+]
+ignore = [
+    "D105",    # magic methods
+    "D107",    # __init__ (documented on the class)
+    "PLR0913", # many arguments is normal for estimators / configs
+    "PLR2004", # magic values in comparisons
+    "N803",    # argument name X (sklearn convention)
+    "N806",    # variable name X / T (maths convention)
+    "N812",    # `import lightning as L`, `features as F`
+    "PLR0917", # estimators / configs take many positional-capable args (sklearn convention)
+    "PLC0415", # deliberate lazy imports (optional deps, import cycles)
+    "TC001", "TC002", "TC003", # runtime imports are needed by pydantic
+    "RUF001", "RUF002", "RUF003", # unicode in docstrings (author names)
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["D", "ANN", "PLR", "N802", "RUF059"]
+"scripts/**" = ["D100", "T201"]
+"src/demo/**" = ["T201"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.format]
+docstring-code-format = true
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["src", "scripts"]
+mypy_path = "src"
+explicit_package_bases = true
+plugins = ["pydantic.mypy"]
+warn_unreachable = true
+
+[[tool.mypy.overrides]]
+module = ["sklearn.*", "scipy.*", "pooch.*", "joblib.*", "pyarrow.*", "pywt.*", "PyEMD.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "src/har_datasets"]
+addopts = "-ra --doctest-modules --import-mode=importlib"
+markers = [
+    "network: downloads real datasets (run with make test-network)",
+    "slow: deep-learning training tests (deselect with -m 'not slow')",
+]

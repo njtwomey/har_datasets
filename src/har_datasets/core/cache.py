@@ -1,0 +1,184 @@
+"""Content-addressed caching of flow results.
+
+Every dataset loaded from the registry carries a ``fingerprint`` derived from its name, builder version and
+pinned file hashes. Applying a declarative step derives the child's fingerprint as
+``derive(parent, step) = hash(parent | step JSON)``, so the key of any intermediate result depends only on how
+it was produced (a Merkle chain), not on when or by which flow. Consequences:
+
+* two flows sharing a prefix of steps share the keys of that prefix, so the second resumes from the longest
+  cached prefix instead of recomputing it;
+* equal configurations hash equally (pydantic dumps defaults too, so ``Resample(fs=50)`` written two ways
+  is the same step);
+* windows and feature matrices extend the same chain (``derive(steps_key, window)``,
+  ``derive(windows_key, feature_set)``).
+
+Results of ad-hoc code (calling ``ds.select(...)`` directly, say) carry no fingerprint and are never
+cached, so a stale hit cannot happen. Bump :data:`CACHE_VERSION` when a transform's semantics change.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections import OrderedDict
+from pathlib import Path
+from typing import Literal
+
+import numpy as np
+from pydantic import BaseModel
+
+from har_datasets.core.config import cache_dir
+from har_datasets.core.dataset import HARDataset
+from har_datasets.core.types import FloatArray
+from har_datasets.core.windows import Windows
+from har_datasets.logging import logger
+
+#: mixed into every key; bump to invalidate all caches when transform semantics change
+CACHE_VERSION = "1"
+
+type Persist = Literal["none", "windows", "all"]
+type Features = tuple[FloatArray, list[str]]
+type _Entry = HARDataset | Windows | Features
+
+
+def derive(parent: str, spec: BaseModel | str) -> str:
+    """Fingerprint of the result of applying ``spec`` to something with fingerprint ``parent``.
+
+    Args:
+        parent: The input's fingerprint.
+        spec: A pydantic model (hashed by its canonical JSON) or a string.
+
+    Returns:
+        A 20-character hex digest.
+
+    Example:
+        >>> derive("abc", "x") == derive("abc", "x") != derive("abd", "x")
+        True
+    """
+    payload = spec if isinstance(spec, str) else spec.model_dump_json()
+    return hashlib.sha256(f"{CACHE_VERSION}|{parent}|{payload}".encode()).hexdigest()[:20]
+
+
+class Cache:
+    """Two-level cache of datasets, windows and feature matrices: an in-memory LRU plus an on-disk store.
+
+    Args:
+        directory: On-disk location; defaults to ``<HAR_DATA_HOME>/cache/flows``.
+        persist: What is written to disk: ``"windows"`` (windows and features, the default; intermediate
+            datasets are large and usually quick to recompute), ``"all"`` (every intermediate dataset too) or
+            ``"none"`` (memory only).
+        memory_items: Number of results kept in memory (0 disables the memory level).
+    """
+
+    def __init__(
+        self, directory: str | Path | None = None, persist: Persist = "windows", memory_items: int = 4
+    ) -> None:
+        self.directory = Path(directory) if directory is not None else cache_dir() / "flows"
+        self.persist = persist
+        self.memory_items = memory_items
+        self.hits = 0
+        self.misses = 0
+        self._memory: OrderedDict[str, _Entry] = OrderedDict()
+
+    def __repr__(self) -> str:
+        return (
+            f"Cache({str(self.directory)!r}, persist={self.persist!r}, hits={self.hits}, misses={self.misses}, "
+            f"in_memory={len(self._memory)})"
+        )
+
+    # ------------------------------------------------------------------ memory level
+
+    def _remember(self, key: str, value: _Entry) -> None:
+        if self.memory_items <= 0:
+            return
+        self._memory[key] = value
+        self._memory.move_to_end(key)
+        while len(self._memory) > self.memory_items:
+            self._memory.popitem(last=False)
+
+    def _recall(self, key: str) -> _Entry | None:
+        value = self._memory.get(key)
+        if value is not None:
+            self._memory.move_to_end(key)
+        return value
+
+    def _count(self, kind: str, key: str, hit: bool) -> None:
+        if hit:
+            self.hits += 1
+            logger.debug("cache hit: {} {}", kind, key)
+        else:
+            self.misses += 1
+
+    # ------------------------------------------------------------------ datasets
+
+    def get_dataset(self, key: str) -> HARDataset | None:
+        """The dataset with fingerprint ``key``, or None."""
+        value = self._recall(f"ds:{key}")
+        if not isinstance(value, HARDataset):
+            path = self.directory / "datasets" / key
+            value = HARDataset.load(path) if (path / "dataset.json").exists() else None
+            if value is not None:
+                self._remember(f"ds:{key}", value)
+        self._count("dataset", key, value is not None)
+        return value
+
+    def put_dataset(self, ds: HARDataset) -> None:
+        """Store a fingerprinted dataset (no-op without a fingerprint)."""
+        if ds.fingerprint is None:
+            return
+        self._remember(f"ds:{ds.fingerprint}", ds)
+        if self.persist == "all":
+            ds.save(self.directory / "datasets" / ds.fingerprint)
+
+    # ------------------------------------------------------------------ windows
+
+    def get_windows(self, key: str) -> Windows | None:
+        """The windows with fingerprint ``key``, or None."""
+        value = self._recall(f"w:{key}")
+        if not isinstance(value, Windows):
+            path = self.directory / "windows" / f"{key}.npz"
+            value = Windows.load(path) if path.exists() else None
+            if value is not None:
+                self._remember(f"w:{key}", value)
+        self._count("windows", key, value is not None)
+        return value
+
+    def put_windows(self, windows: Windows) -> None:
+        """Store fingerprinted windows (no-op without a fingerprint)."""
+        if windows.fingerprint is None:
+            return
+        self._remember(f"w:{windows.fingerprint}", windows)
+        if self.persist != "none":
+            windows.save(self.directory / "windows" / f"{windows.fingerprint}.npz")
+
+    # ------------------------------------------------------------------ features
+
+    def get_features(self, key: str) -> Features | None:
+        """The ``(matrix, feature names)`` stored under ``key``, or None."""
+        value = self._recall(f"f:{key}")
+        if not isinstance(value, tuple):
+            path = self.directory / "features" / f"{key}.npz"
+            value = None
+            if path.exists():
+                with np.load(path, allow_pickle=False) as z:
+                    value = (z["F"], [str(n) for n in z["names"]])
+                self._remember(f"f:{key}", value)
+        self._count("features", key, value is not None)
+        return value
+
+    def put_features(self, key: str, F: FloatArray, names: list[str]) -> None:
+        """Store a feature matrix and its column names."""
+        self._remember(f"f:{key}", (F, names))
+        if self.persist != "none":
+            path = self.directory / "features" / f"{key}.npz"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp.npz")
+            np.savez(tmp, F=F, names=np.array(names, dtype=str))
+            tmp.replace(path)
+
+    def clear(self, disk: bool = False) -> None:
+        """Forget everything in memory, and on disk too if ``disk``."""
+        self._memory.clear()
+        if disk and self.directory.exists():
+            import shutil
+
+            shutil.rmtree(self.directory)

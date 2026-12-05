@@ -1,165 +1,56 @@
-.PHONY: clean data lint requirements sync_data_to_s3 sync_data_from_s3
+# Developer tasks. Everything runs inside the uv-managed environment.
+.DEFAULT_GOAL := help
+UV ?= uv
+SRC := src tests scripts
 
-#################################################################################
-# GLOBALS                                                                       #
-#################################################################################
+.PHONY: help install format lint typecheck test test-fast test-network docs docs-check check prepare bench-smoke bench report clean
 
-PROJECT_DIR := $(shell dirname $(realpath $(lastword $(MAKEFILE_LIST))))
-BUCKET = [OPTIONAL] your-bucket-for-syncing-data (do not include 's3://')
-PROFILE = default
-PROJECT_NAME = har_datasets
-PYTHON_INTERPRETER = pipenv run
-MAKE = /usr/bin/make
+help: ## Show this help
+	@awk 'BEGIN {FS = ":.*##"} /^[a-zA-Z_-]+:.*##/ {printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-ifeq (,$(shell which conda))
-HAS_CONDA=False
-else
-HAS_CONDA=True
-endif
+install: ## Create the environment with all extras and dev tools
+	$(UV) sync --all-extras
 
-#################################################################################
-# COMMANDS                                                                      #
-#################################################################################
+format: ## Auto-format and apply safe lint fixes
+	$(UV) run ruff format $(SRC)
+	$(UV) run ruff check --fix $(SRC)
 
-## Install Python Dependencies
-docs:
-ifeq (True,$(HAS_CONDA))
-	conda install --file requirements.txt
-else
-	pip install -r requirements.txt
-endif
+lint: ## Lint and check formatting
+	$(UV) run ruff check $(SRC)
+	$(UV) run ruff format --check $(SRC)
 
-## Install Python Dependencies
-requirements:
-ifeq (True,$(HAS_CONDA))
-	conda install --file requirements.txt
-else
-	pip install -r requirements.txt
-endif
+typecheck: ## Strict static type checking
+	$(UV) run mypy
 
-## Make Dataset Table
-tables:
-	$(PYTHON_INTERPRETER) make_tables.py
+test: ## Full test suite (incl. doctests and deep-learning tests)
+	$(UV) run pytest
 
-## Download the raw data
-download:
-	$(PYTHON_INTERPRETER) make_download.py
+test-fast: ## Tests without the slow deep-learning ones
+	$(UV) run pytest -m "not slow"
 
-## Delete all compiled Python files
-clean:
-	find . -name "*.pyc" -delete
+test-network: ## Also download and build every real dataset (slow, large)
+	HAR_TEST_NETWORK=1 $(UV) run pytest -m network
 
-## Lint using flake8
-lint:
-	## F401 	module imported but unused
-	## F403 	‘from module import *’ used; unable to detect undefined names
-	## W293 	blank line contains whitespace
-	flake8 . \
-		--exclude=data/,docs/,*__init__.py \
-		--ignore=W293,F401,F403 \
-		--max-line-length=120
+docs: ## Regenerate docs/ and the README dataset table
+	$(UV) run scripts/build_docs.py
 
-## Upload Data to S3
-sync_data_to_s3:
-ifeq (default,$(PROFILE))
-	aws s3 sync data/ s3://$(BUCKET)/data/
-else
-	aws s3 sync data/ s3://$(BUCKET)/data/ --profile $(PROFILE)
-endif
+docs-check: ## Fail if generated docs are stale
+	$(UV) run scripts/build_docs.py --check
 
-## Download Data from S3
-sync_data_from_s3:
-ifeq (default,$(PROFILE))
-	aws s3 sync s3://$(BUCKET)/data/ data/
-else
-	aws s3 sync s3://$(BUCKET)/data/ data/ --profile $(PROFILE)
-endif
+check: lint typecheck test-fast docs-check ## Everything CI runs
 
-## Set up python interpreter environment
-create_environment:
-ifeq (True,$(HAS_CONDA))
-		@echo ">>> Detected conda, creating conda environment."
-ifeq (3,$(findstring 3,$(PYTHON_INTERPRETER)))
-	conda create --name $(PROJECT_NAME) python=3
-else
-	conda create --name $(PROJECT_NAME) python=2.7
-endif
-		@echo ">>> New conda env created. Activate with:\nsource activate $(PROJECT_NAME)"
-else
-	@pip install -q virtualenv virtualenvwrapper
-	@echo ">>> Installing virtualenvwrapper if not already intalled.\nMake sure the following lines are in shell startup file\n\
-	export WORKON_HOME=$$HOME/.virtualenvs\nexport PROJECT_HOME=$$HOME/Devel\nsource /usr/local/bin/virtualenvwrapper.sh\n"
-	@bash -c "source `which virtualenvwrapper.sh`;mkvirtualenv $(PROJECT_NAME) --python=$(PYTHON_INTERPRETER)"
-	@echo ">>> New virtualenv created. Activate with:\nworkon $(PROJECT_NAME)"
-endif
+prepare: ## Download and convert all datasets
+	$(UV) run scripts/prepare_datasets.py
 
-## Test python environment is setup correctly
-test_environment:
-	$(PYTHON_INTERPRETER) test_environment.py
+bench-smoke: ## Tiny benchmark to check the pipeline end to end
+	$(UV) run python -m benchmark run --suite smoke
 
-#################################################################################
-# PROJECT RULES                                                                 #
-#################################################################################
+bench: ## The standard benchmark suite (long)
+	$(UV) run python -m benchmark run --suite standard
 
+report: ## Summarise benchmark results
+	$(UV) run python -m benchmark report --markdown docs/benchmarks.md
 
-
-#################################################################################
-# Self Documenting Commands                                                     #
-#################################################################################
-
-.DEFAULT_GOAL := show-help
-
-# Inspired by <http://marmelab.com/blog/2016/02/29/auto-documented-makefile.html>
-# sed script explained:
-# /^##/:
-# 	* save line in hold space
-# 	* purge line
-# 	* Loop:
-# 		* append newline + line to hold space
-# 		* go to next line
-# 		* if line starts with doc comment, strip comment character off and loop
-# 	* remove target prerequisites
-# 	* append hold space (+ newline) to line
-# 	* replace newline plus comments by `---`
-# 	* print line
-# Separate expressions are necessary because labels cannot be delimited by
-# semicolon; see <http://stackoverflow.com/a/11799865/1968>
-.PHONY: show-help
-show-help:
-	@echo "$$(tput bold)Available rules:$$(tput sgr0)"
-	@echo
-	@sed -n -e "/^## / { \
-		h; \
-		s/.*//; \
-		:doc" \
-		-e "H; \
-		n; \
-		s/^## //; \
-		t doc" \
-		-e "s/:.*//; \
-		G; \
-		s/\\n## /---/; \
-		s/\\n/ /g; \
-		p; \
-	}" ${MAKEFILE_LIST} \
-	| LC_ALL='C' sort --ignore-case \
-	| awk -F '---' \
-		-v ncol=$$(tput cols) \
-		-v indent=19 \
-		-v col_on="$$(tput setaf 6)" \
-		-v col_off="$$(tput sgr0)" \
-	'{ \
-		printf "%s%*s%s ", col_on, -indent, $$1, col_off; \
-		n = split($$2, words, " "); \
-		line_length = ncol - indent; \
-		for (i = 1; i <= n; i++) { \
-			line_length -= length(words[i]) + 1; \
-			if (line_length <= 0) { \
-				line_length = ncol - indent - length(words[i]) - 1; \
-				printf "\n%*s ", -indent, " "; \
-			} \
-			printf "%s ", words[i]; \
-		} \
-		printf "\n"; \
-	}' \
-	| more $(shell test $(shell uname) = Darwin && echo '--no-init --raw-control-chars')
+clean: ## Remove caches and build artefacts (not downloaded data)
+	rm -rf .pytest_cache .ruff_cache .mypy_cache dist build
+	find . -name __pycache__ -type d -prune -exec rm -rf {} +

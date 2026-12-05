@@ -1,156 +1,343 @@
-# Introduction
+# har-datasets
 
-This repository aims to provide a unified interface to wearable-based Human Activity Recognition (HAR) datasets. The philosophy is to acquire many datasets from a wide variety of recording conditions and to translate these into a consistent data format in order to more easily address open questions on feature extraction/representation learning, meta/transfer learning, active learning amongst other tasks. Ultimately, I am to create a home for the easier understanding of the stability, strengths and weaknesses of the state-of-the-art in HAR. 
+Standardised wearable human activity recognition (HAR) datasets with declarative preprocessing,
+scikit-learn feature extraction, PyTorch Lightning models and subject-wise benchmarking.
 
-# Setup
+* **One data model for every dataset.** Continuous sessions with channels named
+  `<placement>.<modality>.<axis>` (e.g. `wrist_dominant.acc.x`), SI units (m/s², rad/s, µT, ...), and a
+  canonical activity vocabulary with coarse groups for cross-dataset work.
+* **Reproducible downloads.** Every remote file is pinned by sha256 and processed data is versioned.
+* **Declarative flows.** Preprocessing is plain pydantic data: serialisable, diffable, hashable and cached.
+* **Standard tooling downstream.** Windows are `(n, channels, time)` arrays. Features are scikit-learn
+  transformers, deep models are Lightning modules with a scikit-learn adapter, and evaluation is
+  subject-wise by default.
 
-## Virtual environment
+## Install
 
-It is good practise to use virtual environments when using this. I have recently been using [miniconda](https://docs.conda.io/en/latest/miniconda.html) as my python management system. It works exactly like anaconda. The following commands create a new environment, activates it and installs the requirements to that environment.
-
-```bash 
-pipenv install --python 3.8 --skip-lock --dev
-pipenv shell
-pre-commit install
+```bash
+uv sync                 # core
+uv sync --all-extras    # + torch / lightning for the deep models
 ```
 
-## dotenv 
-
-Several global variables are required for this library to work. I set these up with the [dotenv](https://pypi.org/project/python-dotenv/) library. This searches for a file called `.env` that should be found in the project root. It then loads environment variables called `PROJECT_ROOT`, `ZIP_ROOT` and `BUILD_ROOT`. In my system, these are set up roughly as follows. 
-
-```bash 
-export PROJECT_ROOT = "/users/username/workspace/har_datasets"
-export ZIP_ROOT = "/users/username/workspace/har_datasets/data/zip"
-export BUILD_ROOT = "/users/username/workspace/har_datasets/data/build"
-```
-
-# Data Format
-
-The data from all datasets listed in this project are converted into one consistent format that consistes of four key elements: 
-
-1. the train/validation/test fold definition file; 
-2. the label file; 
-3. the data file; and
-4. an index file. 
-
-Note, the serialisation format used in this repository is that data are stored on a per-sample basis. This means that each of the files listed above will have the same number of rows. 
-
-## Index File
-
-The following columns are required for the index file:
-
-```
-subject, trail, time
-```
-
-`subject` defines a subject identifier, `trial` allows for different trials to be specified (eg it can distinguish data from subjects who perform a task several times), and `time` defines the time (absolute or relative). Subject and trial should be integers, but need not be contiguous. Although time can be considered unnecessary in many applications (especially if the recording was done in a controlled environment or following a script) it is added here to allow for the detection of missing data (missing time stamps) and time-of-day features (if `time` represents epoch time, for example).
-
-This file must have three columns only. 
-
-## Task Files
-
-The following structure is required for the task files
-
-```
-label_vals
-```
-
-This file must have at least one column. In general, it is expected that the column will be a list of strings (where the string corresponds to the target). This is not a requirement, however, and the label values may be vector-valued. It is important that the correct model and evaluation criteria are associated with the task. 
-
-## Data File
-
-The data format is quite simple:
-
-```
-x, y, z
-```
-
-where `x`, `y` and `z` correspond to the axes of the wearable. By default different files are created for each modality (ie accelerometer, gyroscope and magnetomoter) and for each location (eg wrist, waist). For example, if one accelerometer is on the wrist a file called `accel-wrist` will be created for it. There is no restriction on the number of colums in this file, but we expect that more often than not 3 columns will be present for each axis of the device. 
-
-This file must have at least one column. 
-
-## Fold Definitions
-
-Train and test folds are defined by the columns of this file: 
+## Quick start
 
 ```python
-fold_1
--1
--1
--1
-0
-0
-0
-1
-1
-1
+import har_datasets as hd
+from sklearn.linear_model import SGDClassifier
+from har_datasets.flows import Flow, Resample, Select, Window
+
+hd.enable_logging("INFO")
+ds = hd.load("pamap2")            # downloads, verifies, converts and caches on first use
+print(ds)                         # HARDataset('pamap2', fs=100Hz, subjects=9, sessions=14, channels=31, ...)
+
+flow = Flow(
+    steps=[Select(sites=["wrist"], modalities=["acc", "gyro"]), Resample(fs=50)],
+    window=Window(size=2.56, step=1.28),
+)
+windows = flow(ds)                # Windows: X (n, channels, time), y, subjects
+
+result = hd.fit_evaluate(
+    windows,
+    model=SGDClassifier(loss="log_loss"),            # any scikit-learn classifier instance
+    features="hand_crafted",                         # preset name, extractor, or precomputed matrix
+    strategy="loso",                                 # leave-one-subject-out
+    grid_search={"alpha": [1e-5, 1e-4, 1e-3], "penalty": ["l2", "elasticnet"]},  # tuned per fold, by subject
+)
+print(result.summary())                    # every metric: mean / std / min / max / median over folds, and pooled
+result.save(hd.results_dir("pamap2_sgd"))  # .data_caches/results/pamap2_sgd/{results.json, predictions.parquet}
 ```
 
-The behaviour of these folds is based on scikit-learn's [PredefinedSplit](https://scikit-learn.org/stable/modules/generated/sklearn.model_selection.PredefinedSplit.html) module. Additional folds can (if necessary) be defined by adding supplementary columns to this file. For example if doing 10 times 10-fold cross validation, 10 fold identifiers would be contained in each of the 10 columns. 
+## Datasets
 
-This file must have at least one column. 
+<!-- datasets:begin -->
+| Dataset | Year | Subjects | Rate (Hz) | Placements | Modalities | Activities |
+| --- | --- | ---: | ---: | --- | --- | ---: |
+| [`daphnet_fog`](docs/datasets.md#daphnet_fog) | 2010 | 10 | 64 | ankle, lower_back, thigh | acc | 2 |
+| [`dsads`](docs/datasets.md#dsads) | 2010 | 8 | 25 | chest, knee_left, knee_right, wrist_left, wrist_right | acc, gyro, mag | 19 |
+| [`gotov`](docs/datasets.md#gotov) | 2020 | 28 | 25.6 | ankle_right, chest_left, chest_right, wrist_right | acc | 16 |
+| [`hang_time_har`](docs/datasets.md#hang_time_har) | 2023 | 24 | 50 | wrist_dominant | acc | 10 |
+| [`har70plus`](docs/datasets.md#har70plus) | 2023 | 18 | 50 | lower_back, thigh_right | acc | 7 |
+| [`harth`](docs/datasets.md#harth) | 2021 | 22 | 50 | lower_back, thigh_right | acc | 12 |
+| [`hhar`](docs/datasets.md#hhar) | 2015 | 9 | 50 | waist | acc, gyro | 6 |
+| [`hhar_watch`](docs/datasets.md#hhar_watch) | 2015 | 9 | 50 | wrist | acc, gyro | 6 |
+| [`ku_har`](docs/datasets.md#ku_har) | 2021 | 89 | 100 | waist | acc_body, gyro | 18 |
+| [`mex`](docs/datasets.md#mex) | 2019 | 30 | 100 | thigh, wrist | acc | 7 |
+| [`mhealth`](docs/datasets.md#mhealth) | 2014 | 10 | 50 | ankle_left, chest, wrist_right | acc, ecg, gyro, mag | 12 |
+| [`ntnu_har_children`](docs/datasets.md#ntnu_har_children) | 2024 | 78 | 50 | lower_back, thigh | acc | 13 |
+| [`opportunity`](docs/datasets.md#opportunity) | 2010 | 4 | 30 | ankle_left, ankle_right, forearm_left, forearm_right, hip, knee_right, upper_arm_left, upper_arm_right, upper_back, wrist_left | acc, gyro, mag | 4 |
+| [`opportunity_gestures`](docs/datasets.md#opportunity_gestures) | 2010 | 4 | 30 | ankle_left, ankle_right, forearm_left, forearm_right, hip, knee_right, upper_arm_left, upper_arm_right, upper_back, wrist_left | acc, gyro, mag | 17 |
+| [`pamap2`](docs/datasets.md#pamap2) | 2012 | 9 | 100 | ankle_dominant, chest, wrist_dominant | acc, gyro, hr, mag, temp | 18 |
+| [`realdisp`](docs/datasets.md#realdisp) | 2012 | 17 | 50 | forearm_left, forearm_right, shin_left, shin_right, thigh_left, thigh_right, upper_arm_left, upper_arm_right, upper_back | acc, gyro, mag | 33 |
+| [`uci_har`](docs/datasets.md#uci_har) | 2016 | 30 | 50 | waist | acc, gyro | 12 |
+| [`usc_had`](docs/datasets.md#usc_had) | 2012 | 14 | 100 | hip_right | acc, gyro | 12 |
+| [`vtt_coniot`](docs/datasets.md#vtt_coniot) | 2022 | 13 | 100 | hip, upper_arm_nondominant, upper_back_nondominant | acc, gyro, mag | 16 |
+| [`wisdm19`](docs/datasets.md#wisdm19) | 2019 | 51 | 20 | pocket, wrist_dominant | acc, gyro | 18 |
+<!-- datasets:end -->
 
-Several special fold definitions are also supported. `LOSO` performs leave one subject out cross validation, and `deployable` learns models on all of the data with the expectation that this model is to be deployed outside of the scope of the pipeline that created it. 
+See [docs/datasets.md](docs/datasets.md) for per-dataset details (placements, units, label mappings and data
+quality notes) and [docs/dataset_survey.md](docs/dataset_survey.md) for a survey of other public datasets.
 
-# Contributing
+## How a data flow composes
 
-I hope to receive pull requests for new datasets, processing methods, features, and models to this repository. Requests are likely to be accepted once the exact data format, feature extraction, modelling and evaluation interfaces are relatively stable. 
+The old library built a lazy graph of nodes. This one is a straight line of values:
 
-## Contributing Datasets
+```
+load(name) ─► HARDataset ─► Step ─► Step ─► ... ─► Window ─► Windows ─► features / model ─► fit_evaluate
+              (sessions)    (each HARDataset -> HARDataset)  (X, y, subjects)  (sklearn / Lightning)
+```
 
-1. Create a new [yaml](https://en.m.wikipedia.org/wiki/YAML) file in the `metadata/datasets` directory and fill out the information as accurately as possible. Follow the styles and detail given in the entries named `anguita2013`, `pamap2` and `uschad`. The entry of accurate metadata will be heavily strictly moderated before a submission is accepted. Note:
-    - The name of the file and the `name` filed in the yaml file dataset name must be lower case.
-    - List all sensor modalities in the dataset in the `modalities` field. The modality names should be consistent with the values found in `metadata/modality.yaml`.
-    - List all sensor placements in the dataset in the `placements` field  The placement names should be consistent with the values found in `metadata/placement.yaml`.
-    - List all outputs in the dataset in the `sources` field. For example, if a data source arrives from an accelerometer placed on the wrist, a dict entry like `{"placement": "wrist", "modality": "accel"}`. This can be tedious, but there is great value in doing this. 
-    - If the dataset introduces a new task, add a new file to the `metadata/tasks/<task-name>.yaml` file. List all new target names in this file (see `metadata/tasks/har.yaml` for example). 
-    - If the dataset introduces a new target to an existing task, add it to the end of `tasks/<task-name>.yaml`. 
-    - If the sensor has been placed on a new location add it to the end of `metadata/placement.yaml`. 
-    - If the sensor is of a new modality, add it to the end of `metadata/modality.yaml`. 
-2. Run `make table`. This will update the dataset table in the `tables` directory. Ensure this command executes successully and verify that the entered information is accurate.
-3. Run `make data`. This will download the archive automatically based on the URLs provided in the `download_urls` field from step 1 above. 
-4. Copy the file `src/datasets/__new__.py` to `src/datasets/<dataset-name>.py` (`<dataset-name>` is defined by #1 above). The prupose of this file is to translate the data to the expected format described in the sections above. In particular, separate files with the wearable data, annotated labels, pre-defined folds, and index files are required. Use the existing examples of the aforementioned datasets (`anguita2013`, `pamap2` and `uschad`) that can be found in `src/datasets` as examples of how this has been achieved. 
+**Steps** live in `har_datasets.flows`. Each is a frozen pydantic model wrapping a plain function from
+`har_datasets.transforms`:
 
-## Contributing Pipelines
+| purpose | steps |
+|---|---|
+| channels | `Select`, `Exclude`, `Rename`, `Union` (branches whose channels are concatenated) |
+| sessions and labels | `Filter` (subjects, metadata, minimum duration), `Relabel`, `Trim`, `DropUnlabelled` |
+| cleaning | `Interpolate`, `Clip`, `MedianFilter` |
+| resampling and filtering | `Resample`, `Lowpass`, `Highpass`, `Bandpass`, `Detrend` |
+| scaling | `Normalise` (z-score / robust / min-max, per session or per subject) |
+| derived signals | `SeparateGravity`, `AddMagnitude`, `AddJerk`, `VerticalHorizontal` (gravity-aligned), `AddTilt` |
+| anything else | `Apply(function="my_pkg.module:fn", params={...})`, which calls any importable `fn(ds, **params)` |
 
-(Under construction. See `examples/basic_har.py` for basic examples.)
+**Standard flows** are available by name: `get_flow("standard")` (acc + gyro, 50 Hz, 2.56 s / 50%),
+`acc_only`, `body_gravity`, `orientation_invariant`, `coarse` (coarse labels for cross-dataset work) and
+`free_living` (30 Hz, 10 s windows). Use one as-is or adapt it with `flow.model_copy(update=...)`.
 
-## Contributing Models
+The same pipeline can be written three equivalent ways:
 
-(Under construction. See `src/models/sklearn/basic.py` for basic examples.)
+```python
+# 1. methods / functions: quick exploration
+w = ds.select(sites=["wrist"]).resample(50).window(2.56, 1.28)
 
+# 2. a Flow: the recommended form; it is data (JSON round-trips) and is cacheable
+flow = Flow(steps=[Select(sites=["wrist"]), Resample(fs=50)], window=Window(size=2.56, step=1.28))
+w = flow(ds)
+Flow.model_validate_json(flow.model_dump_json()) == flow   # True
 
-# Datasets
+# 3. from a config file
+flow = Flow.model_validate_json(open("flow.json").read())
+```
 
-The following table enumerates the datasets that are under consideration for inclusion in this repository.
+**Branching** (the flow-level analogue of a feature union) is a `Union` step. Each branch runs on the same
+input and their channels are concatenated:
 
-| First Author | Dataset Name | Paper (URL) | Data Description (URL) | Data Download (URL) | Year | fs | Accel | Gyro | Mag | #Subjects | #Activities | Notes | 
-| ----- | ----- | ----- | ----- | ----- | ----- | ----- | ----- | ----- | ----- | ----- | ----- | ----- |
-| Banos | banos2012 | [A benchmark dataset to evaluate sensor displacement in activity recognition](http://www.orestibanos.com/paper_files/banos_ubicomp_2012.pdf) | [Description](http://archive.ics.uci.edu/ml/datasets/REALDISP+Activity+Recognition+Dataset) | [Download](http://archive.ics.uci.edu/ml/machine-learning-databases/00305/realistic_sensor_displacement.zip) | 2012 | 50 | yes | yes | yes | 17 | 33 |  |
-| Banos | banos2015 | [mHealthDroid: a novel framework for agile development of mobile health applications](https://link.springer.com/chapter/10.1007/978-3-319-13105-4_14) | [Description](http://archive.ics.uci.edu/ml/datasets/mhealth+dataset) | [Download](http://archive.ics.uci.edu/ml/machine-learning-databases/00319/MHEALTHDATASET.zip) | 2015 | 50 | yes | yes | yes | 10 | 12 |  |
-| Barshan | barshan2014 | [Recognizing daily and sports activities in two open source machine learning environments using body-worn sensor units](https://ieeexplore.ieee.org/abstract/document/8130901/) | [Description](https://archive.ics.uci.edu/ml/datasets/daily+and+sports+activities) | [Download](https://archive.ics.uci.edu/ml/machine-learning-databases/00256/data.zip) | 2014 | 25 | yes | yes | yes | 8 | 19 |  |
-| Bruno | bruno2013 | [Analysis of Human Behavior Recognition Algorithms based on Acceleration Data](https://www.researchgate.net/profile/Barbara_Bruno2/publication/261415865_Analysis_of_human_behavior_recognition_algorithms_based_on_acceleration_data/links/53d001320cf25dc05cfca025.pdf) | [Description](DescriptionURL) | [Download](DownloadURL) | 2013 | 32 | yes |  |  | 16 | 14 | Notes |
-| Casale | casale2015 | [Personalization and user verification in wearable systems using biometric walking patterns](https://dl.acm.org/citation.cfm?id=2339117) |  |  | 2012 | 52 | yes |  |  | 7 | 15 |  |
-| Chen | utdmhad | [UTD-MHAD: A Multimodal Dataset for Human Action Recognition Utilizing a Depth Camera and a Wearable Inertial Sensor](https://ieeexplore.ieee.org/abstract/document/7350781) | [Description](https://www.utdallas.edu/~kehtar/UTD-MHAD.html) | [Download](http://www.utdallas.edu/~kehtar/UTD-MAD/Inertial.zip) | 2015 | 50 | yes | yes | | 9 | 21 |  |
-| Chavarriaga | opportunity | [The Opportunity challenge: A benchmark database for on-body sensor-based activity recognition](https://www.sciencedirect.com/science/article/pii/S0167865512004205) | [Description](https://archive.ics.uci.edu/ml/datasets/opportunity+activity+recognition) | [Download](https://archive.ics.uci.edu/ml/machine-learning-databases/00226/OpportunityUCIDataset.zip) | 2012 | 30 | yes | yes | yes | 12 | 7 | Several annotation tracks. |
-| Chereshnev | hugadb | [HuGaDB: Human Gait Database for Activity Recognition from Wearable Inertial Sensor Networks](https://link.springer.com/chapter/10.1007/978-3-319-73013-4_12) | [Description](https://github.com/romanchereshnev/HuGaDB) | [Download](https://www.dropbox.com/s/7nb9g650i5m9k6c/HuGaDB.zip?dl=0) | 2017 | ~56 | yes | yes |  | 18 | 12 |  |
-| Kwapisz | wisdm | [Activity Recognition using Cell Phone Accelerometers](http://www.cis.fordham.edu/wisdm/includes/files/sensorKDD-2010.pdf) | [Description](http://www.cis.fordham.edu/wisdm/dataset.php) | [Download](http://www.cis.fordham.edu/wisdm/includes/datasets/latest/WISDM_ar_latest.tar.gz) | 2012 | 20 | yes |  |  | 29 | 6 |  |
-| Micucci | micucci2017 | [UniMiB SHAR: A Dataset for Human Activity Recognition Using Acceleration Data from Smartphones](https://www.mdpi.com/2076-3417/7/10/1101/html) | [Description](http://www.sal.disco.unimib.it/technologies/unimib-shar/) | [Download](https://www.dropbox.com/s/x2fpfqj0bpf8ep6/UniMiB-SHAR.zip?dl=0) | 2017 | 50 | yes |  |  | 30 | 8 | Notes |
-| Ortiz | ortiz2015 | [Human Activity Recognition on Smartphones with Awareness of Basic Activities and Postural Transitions](https://link.springer.com/chapter/10.1007/978-3-319-11179-7_23) | [Description](http://archive.ics.uci.edu/ml/datasets/Smartphone-Based%20Recognition%20of%20Human%20Activities%20and%20Postural%20Transitions) | [Download](http://archive.ics.uci.edu/ml/machine-learning-databases/00341/HAPT%20Data%20Set.zip) | 2015 | 50 | yes | yes |  | ? | 7 | With postural transitions |
-| Shoaib | shoaib2014 | [Fusion of Smartphone Motion Sensors for Physical Activity Recognition](https://www.mdpi.com/1424-8220/14/6/10146) | [Description](https://www.researchgate.net/publication/266384007_Sensors_Activity_Recognition_DataSet) | [Download](https://www.researchgate.net/profile/Muhammad_Shoaib20/publication/266384007_Sensors_Activity_Recognition_DataSet/data/542e9d260cf277d58e8ec40c/Sensors-Activity-Recognition-DataSet-Shoaib.rar) | 2014 | 50 | yes | yes | yes | 7 | 7 |  |
-| Siirtola | siirtola2012 | [Recognizing human activities user-independently on smartphones based on accelerometer data](https://dialnet.unirioja.es/servlet/articulo?codigo=3954593) | [Description](http://www.oulu.fi/bisg/node/40364) | [Download](http://www.ee.oulu.fi/research/neurogroup/opendata/OpenHAR.zip) | 2012 | 40 | yes | | | 7 | 5 |  |
-| Stisen | stisen2015 | [Smart Devices are Different: Assessing and MitigatingMobile Sensing Heterogeneities for Activity Recognition](https://dl.acm.org/citation.cfm?id=2809718) | [Description](https://archive.ics.uci.edu/ml/datasets/Heterogeneity+Activity+Recognition) | [Download](https://archive.ics.uci.edu/ml/machine-learning-databases/00344/Activity%20recognition%20exp.zip) | 2015 | 50-200 | yes |  |  | 9 | 6 |  |
-| Sztyler | sztyler2016 | [On-body localization of wearable devices: An investigation of position-aware activity recognition](https://ieeexplore.ieee.org/document/7456521) | [Description](http://sensor.informatik.uni-mannheim.de/index.html#dataset_realworld) | [Download](http://wifo5-14.informatik.uni-mannheim.de/sensor/dataset/realworld2016/realworld2016_dataset.zip) | 2016 | 50 | yes | yes | yes | 15 | 8 | Many other sensors also (video, light, sound, etc) |
-| Twomey | spherechallenge | [The SPHERE Challenge: Activity Recognition with Multimodal Sensor Data](https://arxiv.org/abs/1603.00797) | [Description](https://data.bris.ac.uk/data/dataset/8gccwpx47rav19vk8x4xapcog) | [Download](https://data.bris.ac.uk/datasets/8gccwpx47rav19vk8x4xapcog/8gccwpx47rav19vk8x4xapcog.zip) | 2016 | 20 | yes | | | 20 | 20 |  |
-| Ugulino | ugulino2012 | [Wearable Computing: Accelerometers’ Data Classification of Body Postures and Movements](https://link.springer.com/chapter/10.1007/978-3-642-34459-6_6) | [Description](http://groupware.les.inf.puc-rio.br/har) | [Download](http://groupware.les.inf.puc-rio.br/static/har/SystematicReview-RIS-Format.zip) | 2012 | 50 | yes |  |  | 4 | 5 |  |
-| Vavoulas | mobiact | [The MobiAct Dataset: Recognition of Activities of Daily Living using Smartphones](http://www.scitepress.org/Papers/2016/57924/57924.pdf) | [Description](https://bmi.teicrete.gr/en/the-mobifall-and-mobiact-datasets-2/) | [Fill out this form to download](https://bmi.hmu.gr/the-mobifall-and-mobiact-datasets-2/) | 2016 | 100 | yes |  |  | 57 | 9 |  |
+```python
+Flow(steps=[
+    Resample(fs=50),
+    Union(branches=[
+        [Select(modalities=["gyro"])],
+        [Select(modalities=["acc"]), SeparateGravity()],      # acc_body + acc_grav
+    ]),
+    AddMagnitude(modalities=["acc_body", "gyro"]),
+])
+```
 
+**After windowing everything is scikit-learn.** Feature extractors compose with `Pipeline` and
+`FeatureUnion`, so no bespoke composition layer is needed. `FeatureSet` is only a serialisable description of a
+union, so feature configurations can live in experiment configs:
 
+```python
+from sklearn.pipeline import FeatureUnion, make_pipeline
+from har_datasets.features import Extractor, FeatureSet, SpectralFeatures, StatisticalFeatures, WaveletFeatures
 
+model = make_pipeline(
+    FeatureUnion([("stats", StatisticalFeatures()), ("spec", SpectralFeatures(fs=50)), ("dwt", WaveletFeatures())]),
+    RandomForestClassifier(),
+)
+# the same union as data:
+spec = FeatureSet(extractors=[Extractor(kind="statistical"), Extractor(kind="spectral"), Extractor(kind="wavelet")])
+union = spec.build(fs=50, channel_names=windows.channel_names)
+```
 
+## Caching
 
+Every dataset from the registry carries a **fingerprint**: a hash of its name, builder version and pinned
+file hashes. Each declarative step derives its output's fingerprint as `hash(parent fingerprint, step JSON)`.
+Windows and feature matrices extend the same chain. A key therefore describes *how a result was made*,
+whichever flow made it:
 
-# Project Structure
+```python
+cache = hd.Cache()                                   # memory LRU + disk under $HAR_DATA_HOME/cache/flows
+a = Flow(steps=[Resample(fs=50), SeparateGravity()])
+b = Flow(steps=[Resample(fs=50), SeparateGravity(), AddMagnitude()])
+a(ds, cache=cache)
+b(ds, cache=cache)                                   # resumes after SeparateGravity: nothing recomputed
+```
 
-This project follows the [DataScience CookieCutter](https://drivendata.github.io/cookiecutter-data-science/) template with the aim of facilitating reproducible models and results. the majority of commands are executed with the `make` command, and we also provide a high-level data loading interface.
+* Results of ad-hoc code (`ds.select(...)` called directly) have no fingerprint and are never cached, so stale
+  hits are impossible.
+* `persist="windows"` (the default) writes windows and features to disk. `"all"` also writes every
+  intermediate dataset, and `"none"` keeps everything in memory.
+* `compute_features(windows, features, cache)` computes features once for all windows. Extractors are
+  stateless per window, so `fit_evaluate(windows, classifier, features=F)` reuses them across every fold without
+  leakage. The benchmark does this automatically.
 
+## Features
+
+Every extractor maps `(n, channels, time)` to a 2D matrix with readable names
+(`wrist.acc.x__spectral_entropy`).
+
+| module | features |
+|---|---|
+| `statistical` | mean, std, var, cv, min/max/range, quantiles, iqr, mad, rms, skew, kurtosis, histogram entropy |
+| `temporal` | zero/mean crossing rate, slope sign changes, waveform length, mean/max abs diff, longest runs, argmax/argmin position, trend |
+| `norms` | Lp norms over time (L1, L2, L4, L∞), log energy; vector norms across a sensor's axes (orientation invariant) |
+| `peaks` | peak rate, heights, prominences, inter-peak intervals and their CV, widths, valley rate |
+| `spectral` | log power, dominant frequency/ratio, centroid, spread, entropy, roll-off, flatness, band powers |
+| `filterbank` | Butterworth filter-bank band energies; cepstral coefficients (linear or mel triangular banks + DCT) |
+| `wavelets` | multilevel DWT sub-band energy, relative energy, std, entropy (any PyWavelets wavelet) |
+| `emd` | empirical mode decomposition: per-IMF energy share, mean frequency and spread |
+| `autoregressive` | AR coefficients (Burg / Yule-Walker), reflection coefficients, autocorrelation features |
+| `complexity` | Hjorth activity/mobility/complexity, permutation entropy, Katz/Petrosian/Higuchi fractal dimension |
+| `correlation` | cross-channel correlation (all pairs or within sensor) |
+| `ecdf`, `raw` | ECDF representation, flattened raw signal |
+
+Presets: `hand_crafted` (fast, strong default), `comprehensive` (everything except EMD), and one per family.
+Use them with `make_features(name, fs)`, or compose extractors directly.
+
+## Models: bring your own, and tune them
+
+`hd.fit_evaluate(windows, model=..., features=..., strategy=..., grid_search=...)` is the whole interface:
+
+* **`model`**: any scikit-learn compatible classifier instance (your own included). It is cloned for every fold.
+* **`features`**: what the model sees. Pass a preset name (`"hand_crafted"`), a `FeatureSet`, a transformer
+  (`FeatureUnion([...])` of extractors, or your own), or a precomputed `(n_windows, n_features)` matrix. Leave
+  it out and the model gets the raw `(n, channels, time)` windows, as deep models do. The built-in
+  extractors are stateless per window, so they are computed **once** for all windows and shared by every fold
+  and grid candidate (cached if you pass `cache=Cache()`). Anything stateful (e.g. a scaler) is fitted inside
+  each training fold.
+* **`strategy`**: `"loso"`, `"kfold-5"`, `"predefined"`, `"holdout"` or explicit `(train, test)` splits.
+* **`grid_search`**: a parameter grid using the **model's own parameter names**. Within every outer
+  training fold, a grid search picks the parameters using subject-wise inner CV (`inner_splits=3`), refits on
+  the whole training fold and is scored on the held-out subjects. This is nested CV, so the test subjects never
+  influence tuning. Use `n_iter=20` for a randomised search over the same grid, and `scoring=` to change the
+  selection metric. The parameters each fold chose are recorded in the results.
+
+```python
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.pipeline import FeatureUnion
+from har_datasets.features import StatisticalFeatures, WaveletFeatures
+
+result = hd.fit_evaluate(
+    windows,
+    model=HistGradientBoostingClassifier(),
+    features=FeatureUnion([("stats", StatisticalFeatures()), ("wavelets", WaveletFeatures())]),
+    strategy="kfold-5",
+    grid_search={"learning_rate": [0.05, 0.1], "max_leaf_nodes": [15, 31, 63]},
+    n_jobs=5,                                   # outer folds in parallel
+)
+[f.best_params for f in result.report.folds]  # what each fold chose
+```
+
+To cross-validate a full pipeline instead (features fitted per fold), pass it as `model` and prefix grid keys
+the scikit-learn way (`"randomforestclassifier__max_depth"`). If you want the search object itself,
+`har_datasets.models.subject_search(estimator, grid)` builds it; `fit_evaluate` passes subjects as `groups` to
+any search, and logs a warning if a search's `cv` ignores subjects.
+
+**Models as data.** For configs and the benchmark, a `Component` describes any importable class or factory
+by import path and parameters. Parameters can nest further components (pipelines, unions, searches, your own
+classes):
+
+```python
+from har_datasets.models import Component, build_model
+spec = Component.from_object(model).named("wavelet_mine")   # from a Python object...
+spec.model_dump_json()                                    # ...to JSON: {"class": "sklearn.pipeline.Pipeline", ...}
+build_model(spec, fs=50)                                  # ...and back; fs / channel_names / random_state injected
+```
+
+`har_datasets.models.BASELINES` holds a few labelled reference specs (`rf_hand_crafted`, `logreg_ecdf`,
+`fcn`, ...). They are only examples; nothing requires using them.
+
+### Deep learning
+
+```python
+from har_datasets.models.deep import TorchClassifier, HARDataModule, HARClassifierModule
+clf = TorchClassifier(arch="resnet", epochs=40)        # scikit-learn API, Lightning inside
+hd.fit_evaluate(windows, model=clf, strategy="loso")
+```
+
+`HARDataModule` and `HARClassifierModule` can also be used directly with a `lightning.Trainer`
+(see `src/demo/deep_learning.py`). Early stopping uses a validation split taken from the training subjects.
+
+## Evaluation and results
+
+* **Strategies:** `loso`, `kfold-<k>` (subject-wise), `predefined` (the dataset's official split) and
+  `holdout` (30% of subjects). Splits are `(train, test)` index pairs, compatible with scikit-learn's `cv=`.
+* **Validation is nested.** Tuning and early stopping only ever see the training fold, split by subject.
+* **Everything is measured once and stored.** `fit_evaluate` returns an `Evaluation`. It holds a typed
+  `EvaluationReport` (pydantic, written as `results.json`) and every out-of-fold prediction with class
+  probabilities (`predictions.parquet`). You look results up instead of recomputing them:
+
+```
+EvaluationReport
+├── strategy, classes, schema_version
+├── folds[]: fold, train_subjects, test_subjects, n_train, n_test, fit/predict seconds,
+│            best_params, best_inner_score, report
+├── pooled: report on all out-of-fold predictions together
+├── across_folds: {metric: mean / std / min / max / median / n}
+└── per_class_across_folds: {class: {metric: mean / std / ...}}
+
+report
+├── overall: accuracy, error rate, balanced accuracy (raw and chance-adjusted), precision / recall / F1 /
+│            Jaccard / specificity as macro, micro and weighted, G-mean, Cohen's kappa, MCC; with
+│            probabilities also log loss, Brier, top-2/top-3 accuracy, AUROC and average precision
+│            (macro / micro / weighted), ECE, MCE, mean confidence, over-confidence
+├── per_class: {class: support, predicted, tp, fp, fn, tn, precision, recall, specificity, F1, Jaccard,
+│               AUROC, average precision, Brier}
+├── confusion: labels, counts, row-normalised, column-normalised
+└── calibration: reliability bins (count, confidence, accuracy), ECE, MCE
+```
+
+```python
+r = hd.Evaluation.load(hd.results_dir("pamap2_sgd")).report
+r.pooled.overall.f1.weighted                    # pooled weighted F1
+r.across_folds["auroc_macro"].std               # spread of macro AUROC across folds
+r.folds[3].test_subjects, r.folds[3].report.per_class["walking"].recall
+r.pooled.confusion.frame("true")                # row-normalised contingency table as a DataFrame
+```
+
+Undefined values (recall of a class a test subject never performed, AUROC with one class) are `null`, never
+NaN. Macro and weighted averages run over the classes present in the true labels. Every number comes from
+`har_datasets.evaluation.metrics.compute_report`.
+
+## Configuration
+
+Settings come from environment variables or a `.env` file (see `.env.example`):
+
+| variable | default | meaning |
+|---|---|---|
+| `HAR_DATA_HOME` | `./.data_caches` | everything written: `catalogue/{raw,processed}/<name>`, `cache/`, `results/` |
+| `HAR_LOG_LEVEL` | `INFO` | level used by `enable_logging()` |
+| `HAR_LOG_FILE` | unset | also log to this file |
+
+Logging uses loguru. It is silent by default, like any library, until you call `hd.enable_logging()`.
+
+## Command line, scripts, benchmark and demos
+
+```bash
+uv run har datasets                       # list datasets
+uv run har info pamap2                    # metadata
+uv run har prepare pamap2 uci_har         # download + convert
+
+uv run python -m benchmark run --suite smoke
+uv run python -m benchmark report
+uv run python -m demo.quickstart          # also: flows, features, sklearn_interop, deep_learning, ...
+```
+
+## Development
+
+```bash
+make install      # uv sync --all-extras
+make format       # ruff format + safe fixes
+make check        # lint, strict mypy, fast tests, generated-docs check (what CI runs)
+make test         # full test suite including deep-learning tests
+make docs         # regenerate docs/ and the table above
+make help         # everything else
+```
+
+Tests mirror the source tree (`tests/har_datasets/features/test_wavelets.py` tests
+`src/har_datasets/features/wavelets.py`). Tests that download real data are opt-in: `make test-network`.
+
+## License
+
+MIT (code). Each dataset has its own license. See its entry in [docs/datasets.md](docs/datasets.md).

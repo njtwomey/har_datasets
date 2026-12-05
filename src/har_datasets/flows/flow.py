@@ -1,0 +1,99 @@
+"""A :class:`Flow`: steps applied in order, then windowing, with optional content-addressed caching."""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from har_datasets.core.cache import Cache, derive
+from har_datasets.core.dataset import HARDataset
+from har_datasets.core.windows import Windows
+from har_datasets.flows.steps import AnyStep, Resample, Select
+from har_datasets.logging import logger
+from har_datasets.transforms.windowing import make_windows
+
+
+class Window(BaseModel):
+    """Windowing parameters (see :func:`~har_datasets.transforms.windowing.make_windows`)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    size: float = Field(2.56, gt=0, description="Window length in seconds")
+    step: float | None = Field(1.28, gt=0, description="Stride in seconds (default: no overlap)")
+    label: Literal["mode", "center"] = "mode"
+    min_purity: float = Field(0.0, ge=0, le=1)
+
+    def __call__(self, ds: HARDataset) -> Windows:
+        """Window the dataset; the windows' fingerprint derives from the dataset's."""
+        windows = make_windows(ds, self.size, self.step, label=self.label, min_purity=self.min_purity)
+        return windows.with_fingerprint(derive(ds.fingerprint, self) if ds.fingerprint else None)
+
+
+def _default_steps() -> list[AnyStep]:
+    return [Select(modalities=["acc", "gyro"]), Resample(fs=50)]
+
+
+class Flow(BaseModel):
+    """``steps`` applied in order, then ``window``.
+
+    ``description`` is documentation only: it is not part of any cache key.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    description: str = ""
+    steps: list[AnyStep] = Field(default_factory=_default_steps)
+    window: Window = Window()
+
+    def fingerprints(self, source: str) -> list[str]:
+        """Cache keys along the flow: the source, the result of each step, then the windows."""
+        keys = [source]
+        for step in self.steps:
+            keys.append(derive(keys[-1], step))
+        keys.append(derive(keys[-1], self.window))
+        return keys
+
+    def transform(self, ds: HARDataset, cache: Cache | None = None) -> HARDataset:
+        """Apply the steps (without windowing).
+
+        Args:
+            ds: Input dataset.
+            cache: Optional cache; with a fingerprinted input, the longest already-computed prefix of the steps
+                is reused and every newly computed step result is stored.
+
+        Returns:
+            The transformed dataset.
+        """
+        steps = list(self.steps)
+        start = 0
+        if cache is not None and ds.fingerprint is not None:
+            keys = self.fingerprints(ds.fingerprint)
+            for i in range(len(steps), 0, -1):
+                hit = cache.get_dataset(keys[i])
+                if hit is not None:
+                    logger.info("Flow on {}: reusing cached result of the first {} step(s)", ds.name, i)
+                    ds, start = hit, i
+                    break
+        for step in steps[start:]:
+            ds = step.apply(ds)
+            logger.debug("after {}: {}", step, ds)
+            if cache is not None:
+                cache.put_dataset(ds)
+        return ds
+
+    def __call__(self, ds: HARDataset, cache: Cache | None = None) -> Windows:
+        """Apply the steps and window the result, reusing cached results when a cache is given."""
+        if cache is not None and ds.fingerprint is not None:
+            hit = cache.get_windows(self.fingerprints(ds.fingerprint)[-1])
+            if hit is not None:
+                logger.info("Flow on {}: windows cached", ds.name)
+                return hit
+        windows = self.window(self.transform(ds, cache))
+        if cache is not None:
+            cache.put_windows(windows)
+        logger.info("Flow on {} -> {}", ds.name, windows)
+        return windows
+
+
+Flow.model_rebuild()
