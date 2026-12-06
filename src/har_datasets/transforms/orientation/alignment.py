@@ -331,7 +331,7 @@ def _estimate_rotations(
     rows = np.arange(len(c))
     best = scores.argmin(axis=1)
     if rotations == "cube" or starts < 1:
-        return _CUBE[best].copy(), scores[rows, best]
+        return _CUBE[best].copy(), np.maximum(scores[rows, best], 0.0)  # a distance: no rounding below zero
     top = np.argsort(scores, axis=1, kind="stable")[:, :starts]  # the best cube rotation first
     pair = np.repeat(rows, top.shape[1])
     R, value = _CUBE[top.ravel()].copy(), scores[pair, top.ravel()]
@@ -339,7 +339,8 @@ def _estimate_rotations(
     R = _nearest_rotations(R)
     value = _quadratic_value(c[pair], g[pair], K[pair], R).reshape(-1, top.shape[1])
     pick = value.argmin(axis=1)
-    return R.reshape(-1, top.shape[1], 3, 3)[rows, pick], value[rows, pick]
+    # the expanded quadratic form can round a tiny distance below zero; a distance is never negative
+    return R.reshape(-1, top.shape[1], 3, 3)[rows, pick], np.maximum(value[rows, pick], 0.0)
 
 
 def estimate_rotation(

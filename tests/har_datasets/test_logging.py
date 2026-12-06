@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 import textwrap
@@ -24,7 +25,7 @@ def _run(code: str) -> str:
     """)
     out = subprocess.run([sys.executable, "-c", prelude + textwrap.dedent(code)], capture_output=True, text=True,
                          check=True, timeout=120)  # fmt: skip
-    return out.stderr
+    return re.sub(r"\x1b\[[0-9;]*m", "", out.stderr)  # loguru colours its output on CI runners
 
 
 def test_application_messages_survive_enable_logging():

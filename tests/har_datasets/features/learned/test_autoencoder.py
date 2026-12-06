@@ -75,9 +75,11 @@ def test_autoencoder_imports_torch_only_when_fitted():
 
 def test_both_learned_extractors_are_features():
     import har_datasets as hd
-    import har_datasets.models.deep as deep
     from har_datasets.features.learned import autoencoder, sparse_coding
 
     assert hd.features.ConvAutoencoderFeatures is autoencoder.ConvAutoencoderFeatures
     assert hd.features.SparseCodingFeatures is sparse_coding.SparseCodingFeatures
+    pytest.importorskip("lightning")  # importing models.deep needs the torch extra
+    import har_datasets.models.deep as deep
+
     assert not hasattr(deep, "ConvAutoencoderFeatures")
