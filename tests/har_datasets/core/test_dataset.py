@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 import har_datasets as hd
+from har_datasets.core import dataset as dataset_module
 from har_datasets.core.dataset import HARDataset, concat
 
 
@@ -84,3 +87,42 @@ def test_is_frozen(dataset):
     assert isinstance(dataset, HARDataset)
     with pytest.raises(AttributeError):
         dataset.fs = 10
+
+
+def _assert_same(a: HARDataset, b: HARDataset) -> None:
+    assert a.channel_names == b.channel_names
+    assert a.classes == b.classes
+    assert len(a.sessions) == len(b.sessions)
+    for x, y in zip(a.sessions, b.sessions, strict=True):
+        assert (x.subject, dict(x.meta)) == (y.subject, dict(y.meta))
+        assert x.data.dtype == np.float32
+        assert x.labels.dtype == np.int16
+        np.testing.assert_array_equal(x.data, y.data)
+        np.testing.assert_array_equal(x.labels, y.labels)
+
+
+@pytest.mark.parametrize(("rows", "groups"), [(3000, 16), (12000, 4), (2**20, 1)])
+def test_save_writes_sessions_in_row_groups(dataset, tmp_path, monkeypatch, rows, groups):
+    monkeypatch.setattr(dataset_module, "ROW_GROUP_ROWS", rows)
+    assert {len(s) for s in dataset.sessions} == {5000}
+    path = dataset.save(tmp_path / "ds")
+    pf = pq.ParquetFile(path / "data.parquet")
+    assert pf.metadata.num_row_groups == groups
+    assert pf.schema_arrow.names[:3] == ["subject", "session", "label"]
+    assert pf.schema_arrow.field(dataset.channel_names[0]).type == pa.float32()
+    _assert_same(HARDataset.load(path), dataset)
+
+
+def test_load_reads_single_table_files(dataset, tmp_path):
+    """Files written by the original ``save`` (one table built in memory) still load."""
+    path = dataset.save(tmp_path / "ds")
+    lengths = np.array([len(s) for s in dataset.sessions])
+    data = np.concatenate([s.data for s in dataset.sessions])
+    table = {
+        "subject": pa.array(np.repeat([s.subject for s in dataset.sessions], lengths)),
+        "session": pa.array(np.repeat(np.arange(len(dataset.sessions), dtype=np.int32), lengths)),
+        "label": pa.array(np.concatenate([s.labels for s in dataset.sessions]).astype(np.int16)),
+        **{name: pa.array(np.ascontiguousarray(data[:, j])) for j, name in enumerate(dataset.channel_names)},
+    }
+    pq.write_table(pa.table(table), path / "data.parquet", compression="zstd", row_group_size=7000)
+    _assert_same(HARDataset.load(path), dataset)

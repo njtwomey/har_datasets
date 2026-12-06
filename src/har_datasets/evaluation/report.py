@@ -4,6 +4,7 @@ Structure (all pydantic, so it round-trips through JSON)::
 
     EvaluationReport
     ├── classes, strategy, schema_version
+    ├── provenance: Provenance         dataset, windows (fingerprint and recipe), features, model, versions, time
     ├── folds: [FoldReport]            one per outer fold
     │   ├── fold, train_subjects, test_subjects, n_train, n_test, timings
     │   └── report: Report             metrics on that fold's test windows
@@ -19,11 +20,13 @@ Structure (all pydantic, so it round-trips through JSON)::
     ├── per_class: {class: ClassMetrics}   support, tp / fp / fn / tn, precision, recall, specificity, F1,
     │                                      Jaccard, AUROC, average precision, Brier
     ├── confusion: Confusion           labels, counts, row- and column-normalised
-    └── calibration: Calibration       reliability-diagram bins, ECE, MCE
+    ├── calibration: Calibration       reliability-diagram bins, ECE, MCE
+    └── segments: SegmentMetrics       the predictions over time: segments, edit score, segmental F1, switches
+                                       per minute, Ward et al.'s event errors (see :mod:`.timeline`)
 
 Conventions: macro and weighted averages are over the classes present in the true labels (a test subject who
 never performed an activity does not count as a zero). Undefined values (e.g. recall of an absent class, AUROC
-with a single class) are ``None``, never NaN.
+with a single class) are ``None``, never NaN. Reports of schema version 1 (no provenance, no segments) still load.
 """
 
 from __future__ import annotations
@@ -35,7 +38,7 @@ import numpy as np
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, JsonValue
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 #: a JSON array with no nested arrays / objects (JSON strings cannot contain raw newlines, so this is safe)
 _FLAT_ARRAY = re.compile(r"\[[^\[\]{}]*\]")
 
@@ -154,6 +157,71 @@ class Calibration(_Model):
     bins: list[CalibrationBin]
 
 
+class TrueEvents(_Model):
+    """What became of each true event (a run of one class), after Ward et al. (2011).
+
+    Every event falls in exactly one category: matched by one predicted event of its class (``correct``), split
+    into several (``fragmented``), joined with neighbours of its class into one predicted event (``merged``),
+    both, or not found at all (``deleted``).
+    """
+
+    n: int
+    correct: int
+    fragmented: int
+    merged: int
+    fragmented_merged: int
+    deleted: int
+
+
+class PredictedEvents(_Model):
+    """What each predicted event (a run of one predicted class) is, after Ward et al. (2011).
+
+    One of: matches one true event (``correct``), is one of several fragments of a true event (``fragmenting``),
+    spans several true events (``merging``), both, or overlaps no true event of its class (``inserted``).
+    """
+
+    n: int
+    correct: int
+    fragmenting: int
+    merging: int
+    fragmenting_merging: int
+    inserted: int
+
+
+class SegmentMetrics(_Model):
+    """The predictions as a sequence: segments (runs of one label) rather than windows (see :mod:`.timeline`)."""
+
+    n_chains: int
+    minutes: float | None
+    true_segments: int
+    predicted_segments: int
+    #: predicted segments per true segment: 1 is ideal, flickering predictions raise it
+    over_segmentation: float | None
+    switches_per_minute_true: float | None
+    switches_per_minute_predicted: float | None
+    #: 1 - normalised edit distance between the true and predicted sequences of segment labels (Lea et al. 2016)
+    edit_score: float | None
+    #: segmental F1 at IoU thresholds 0.1, 0.25 and 0.5 (Lea et al. 2017)
+    f1_at_10: float | None
+    f1_at_25: float | None
+    f1_at_50: float | None
+    true_events: TrueEvents
+    predicted_events: PredictedEvents
+
+    def flat(self) -> dict[str, float | None]:
+        """The headline numbers, named for tables: ``segment_edit``, ``segment_f1_50``, ``over_segmentation``, ..."""
+        t, p = self.true_events, self.predicted_events
+        return {
+            "segment_edit": self.edit_score, "segment_f1_10": self.f1_at_10, "segment_f1_25": self.f1_at_25,
+            "segment_f1_50": self.f1_at_50, "over_segmentation": self.over_segmentation,
+            "switches_per_minute": self.switches_per_minute_predicted,
+            "events_fragmented": (t.fragmented + t.fragmented_merged) / t.n if t.n else None,
+            "events_merged": (t.merged + t.fragmented_merged) / t.n if t.n else None,
+            "events_deleted": t.deleted / t.n if t.n else None,
+            "events_inserted": p.inserted / p.n if p.n else None,
+        }  # fmt: skip
+
+
 class Report(_Model):
     """Everything measured on one set of predictions."""
 
@@ -161,6 +229,11 @@ class Report(_Model):
     per_class: dict[str, ClassMetrics]
     confusion: Confusion
     calibration: Calibration | None = None
+    segments: SegmentMetrics | None = None
+
+    def flat(self) -> dict[str, float | None]:
+        """Every scalar metric: :meth:`OverallMetrics.flat` and, when measured, :meth:`SegmentMetrics.flat`."""
+        return self.overall.flat() | (self.segments.flat() if self.segments is not None else {})
 
     def per_class_frame(self) -> pd.DataFrame:
         """Per-class metrics as a DataFrame (one row per class)."""
@@ -203,7 +276,26 @@ class FoldReport(_Model):
     test_dataset: str | None = None
     best_params: dict[str, JsonValue] | None = None
     best_inner_score: float | None = None
+    #: cache key of the fitted model (``Cache(models=True)``), to reload it with ``cache.get_model(model_key)``
+    model_key: str | None = None
     report: Report
+
+
+class Provenance(_Model):
+    """Where a result came from: the data, how it was windowed, the features, the model and the software."""
+
+    dataset: str
+    n_windows: int
+    #: fingerprint of the windows (see :mod:`har_datasets.core.cache`), None for ad-hoc windows
+    windows: str | None = None
+    #: the flow or pool that made the windows, with its source
+    recipe: JsonValue = None
+    features: JsonValue = None
+    model: JsonValue = None
+    #: cache key of what the model was fitted on (windows or features), the parent of every fold's model key
+    data_key: str | None = None
+    versions: dict[str, str] = {}
+    created: str | None = None
 
 
 class EvaluationReport(_Model):
@@ -212,16 +304,25 @@ class EvaluationReport(_Model):
     schema_version: int = SCHEMA_VERSION
     strategy: str
     classes: list[str]
+    provenance: Provenance | None = None
     folds: list[FoldReport]
     pooled: Report
     across_folds: dict[str, Stats]
     per_class_across_folds: dict[str, dict[str, Stats]]
 
     @classmethod
-    def from_folds(cls, strategy: str, classes: list[str], folds: list[FoldReport], pooled: Report) -> EvaluationReport:
+    def from_folds(
+        cls,
+        strategy: str,
+        classes: list[str],
+        folds: list[FoldReport],
+        pooled: Report,
+        provenance: Provenance | None = None,
+    ) -> EvaluationReport:
         """Assemble a report, computing the across-fold statistics."""
-        flats = [f.report.overall.flat() for f in folds]
-        across = {k: Stats.of([fl.get(k) for fl in flats]) for k in (flats[0] if flats else {})}
+        flats = [f.report.flat() for f in folds]
+        keys = list(dict.fromkeys(k for fl in flats for k in fl))
+        across = {k: Stats.of([fl.get(k) for fl in flats]) for k in keys}
         numeric = [k for k, f in ClassMetrics.model_fields.items() if f.annotation is not int]
         per_class = {
             c: {
@@ -231,8 +332,8 @@ class EvaluationReport(_Model):
             for c in classes
         }
         return cls(
-            strategy=strategy, classes=classes, folds=folds, pooled=pooled, across_folds=across,
-            per_class_across_folds=per_class,
+            strategy=strategy, classes=classes, provenance=provenance, folds=folds, pooled=pooled,
+            across_folds=across, per_class_across_folds=per_class,
         )  # fmt: skip
 
     def to_json(self) -> str:

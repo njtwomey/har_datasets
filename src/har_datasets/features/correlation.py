@@ -38,11 +38,13 @@ class CorrelationFeatures(WindowFeatures):
         pairs = self._pairs()
         if not pairs:
             return np.zeros((X.shape[0], 0))
-        centred = X - X.mean(axis=2, keepdims=True)
-        norm = np.sqrt((centred**2).sum(axis=2))
-        z = centred / np.where(norm > 1e-12, norm, 1.0)[..., None]
+        z = X - X.mean(axis=2, keepdims=True)
+        norm = np.sqrt((z**2).sum(axis=2))
+        z /= np.where(norm > 1e-12, norm, 1.0)[..., None]
+        # one (channels x channels) Gram matrix per window; indexing z by pair instead would materialise
+        # (n_windows, n_pairs, n_timesteps) twice, which grows with the square of the channel count
         i, j = np.array(pairs).T
-        out: FloatArray = np.einsum("npt,npt->np", z[:, i], z[:, j])
+        out: FloatArray = np.matmul(z, z.transpose(0, 2, 1))[:, i, j]
         return out
 
     def _feature_names(self) -> list[str]:

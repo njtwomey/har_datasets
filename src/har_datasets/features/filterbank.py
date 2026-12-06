@@ -7,7 +7,6 @@ from collections.abc import Sequence
 from typing import Literal
 
 import numpy as np
-from scipy.fft import dct
 from scipy.signal import butter, get_window, sosfiltfilt
 
 from har_datasets.core.types import FloatArray
@@ -96,6 +95,25 @@ def _band_statistic(name: str, y: FloatArray) -> FloatArray:
     return out
 
 
+def dct_matrix(n_in: int, n_out: int) -> FloatArray:
+    """The first ``n_out`` rows of the orthonormal DCT-II matrix of size ``n_in``.
+
+    ``x @ dct_matrix(n, k).T`` equals ``scipy.fft.dct(x, type=2, norm="ortho")[..., :k]`` up to rounding.
+
+    Example:
+        >>> import numpy as np
+        >>> from scipy.fft import dct
+        >>> x = np.arange(6.0)
+        >>> bool(np.allclose(x @ dct_matrix(6, 3).T, dct(x, type=2, norm="ortho")[:3]))
+        True
+    """
+    k = np.arange(min(n_out, n_in))[:, None]
+    i = np.arange(n_in)[None, :]
+    out: FloatArray = np.cos(np.pi * k * (2 * i + 1) / (2 * n_in)) * np.sqrt(2.0 / n_in)
+    out[0] /= np.sqrt(2.0)
+    return out
+
+
 def _mel(f: FloatArray) -> FloatArray:
     out: FloatArray = 2595.0 * np.log10(1.0 + f / 700.0)
     return out
@@ -155,9 +173,11 @@ class CepstralFeatures(PerChannelFeatures):
         taper = get_window("hann", n)
         power = np.abs(np.fft.rfft((X - X.mean(axis=2, keepdims=True)) * taper, axis=2)) ** 2 / n
         freqs = np.fft.rfftfreq(n, 1.0 / self.fs)
-        energies = np.log(power @ self._filterbank(freqs).T + 1e-10)
-        out: FloatArray = dct(energies, type=2, norm="ortho", axis=2)[..., : self.n_coefficients]
+        # einsum with explicit matrices rather than BLAS / scipy.fft.dct, whose rounding depends on how many
+        # rows are transformed together: a window's features must not depend on the other windows in the batch
+        energies = np.log(np.einsum("ncf,kf->nck", power, self._filterbank(freqs)) + 1e-10)
+        out: FloatArray = np.einsum("nck,jk->ncj", energies, dct_matrix(self.n_filters, self.n_coefficients))
         return out
 
     def _statistic_names(self) -> list[str]:
-        return [f"cc{i}" for i in range(self.n_coefficients)]
+        return [f"cc{i}" for i in range(min(self.n_coefficients, self.n_filters))]

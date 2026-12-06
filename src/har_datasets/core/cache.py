@@ -10,7 +10,10 @@ it was produced (a Merkle chain), not on when or by which flow. Consequences:
 * equal configurations hash equally (pydantic dumps defaults too, so ``Resample(fs=50)`` written two ways
   is the same step);
 * windows and feature matrices extend the same chain (``derive(steps_key, window)``,
-  ``derive(windows_key, feature_set)``).
+  ``derive(windows_key, feature_set)``);
+* with ``Cache(models=True)``, fitted models extend it too: ``derive(data_key, model spec + training subjects)``,
+  so an identical fit on identical data and the same fold is loaded instead of repeated (see
+  :mod:`har_datasets.core.persistence`).
 
 Results of ad-hoc code (calling ``ds.select(...)`` directly, say) carry no fingerprint and are never
 cached, so a stale hit cannot happen. Bump :data:`CACHE_VERSION` when a transform's semantics change.
@@ -24,10 +27,11 @@ from pathlib import Path
 from typing import Literal
 
 import numpy as np
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue
 
 from har_datasets.core.config import cache_dir
 from har_datasets.core.dataset import HARDataset
+from har_datasets.core.persistence import MANIFEST, load_model, save_model
 from har_datasets.core.types import FloatArray
 from har_datasets.core.windows import Windows
 from har_datasets.logging import logger
@@ -38,6 +42,15 @@ CACHE_VERSION = "1"
 type Persist = Literal["none", "windows", "all"]
 type Features = tuple[FloatArray, list[str]]
 type _Entry = HARDataset | Windows | Features
+
+
+def _nbytes(value: _Entry) -> int:
+    """Memory held by a cached result (its arrays)."""
+    if isinstance(value, HARDataset):
+        return sum(s.data.nbytes + s.labels.nbytes for s in value.sessions)
+    if isinstance(value, Windows):
+        return int(value.X.nbytes + sum(v.X.nbytes for v in value.views.values()) + value.y.nbytes)
+    return int(value[0].nbytes)
 
 
 def derive(parent: str, spec: BaseModel | str) -> str:
@@ -67,33 +80,49 @@ class Cache:
             datasets are large and usually quick to recompute), ``"all"`` (every intermediate dataset too) or
             ``"none"`` (memory only).
         memory_items: Number of results kept in memory (0 disables the memory level).
+        memory_bytes: Most bytes the memory level holds (None: no limit). The least recently used results go first;
+            a result larger than this is never held in memory.
+        models: Also store fitted models (on disk, under ``models/``), and reuse them for identical fits.
     """
 
     def __init__(
-        self, directory: str | Path | None = None, persist: Persist = "windows", memory_items: int = 4
+        self,
+        directory: str | Path | None = None,
+        persist: Persist = "windows",
+        memory_items: int = 4,
+        models: bool = False,
+        memory_bytes: int | None = 2 * 2**30,
     ) -> None:
         self.directory = Path(directory) if directory is not None else cache_dir() / "flows"
         self.persist = persist
         self.memory_items = memory_items
+        self.memory_bytes = memory_bytes
+        self.models = models
         self.hits = 0
         self.misses = 0
         self._memory: OrderedDict[str, _Entry] = OrderedDict()
+        self._sizes: dict[str, int] = {}
 
     def __repr__(self) -> str:
         return (
             f"Cache({str(self.directory)!r}, persist={self.persist!r}, hits={self.hits}, misses={self.misses}, "
-            f"in_memory={len(self._memory)})"
+            f"in_memory={len(self._memory)}, memory_mb={sum(self._sizes.values()) / 2**20:.0f})"
         )
 
     # ------------------------------------------------------------------ memory level
 
     def _remember(self, key: str, value: _Entry) -> None:
-        if self.memory_items <= 0:
+        size = _nbytes(value)
+        if self.memory_items <= 0 or (self.memory_bytes is not None and size > self.memory_bytes):
             return
         self._memory[key] = value
+        self._sizes[key] = size
         self._memory.move_to_end(key)
-        while len(self._memory) > self.memory_items:
-            self._memory.popitem(last=False)
+        while len(self._memory) > self.memory_items or (
+            self.memory_bytes is not None and sum(self._sizes.values()) > self.memory_bytes
+        ):
+            old, _ = self._memory.popitem(last=False)
+            self._sizes.pop(old, None)
 
     def _recall(self, key: str) -> _Entry | None:
         value = self._memory.get(key)
@@ -175,9 +204,34 @@ class Cache:
             np.savez(tmp, F=F, names=np.array(names, dtype=str))
             tmp.replace(path)
 
+    # ------------------------------------------------------------------ models
+
+    def model_path(self, key: str) -> Path:
+        """Directory of the model stored under ``key``."""
+        return self.directory / "models" / key
+
+    def get_model(self, key: str) -> object | None:
+        """The fitted model stored under ``key``, or None (always None unless ``models=True``)."""
+        path = self.model_path(key)
+        model = None
+        if self.models and (path / MANIFEST).exists():
+            try:
+                model = load_model(path)
+            except Exception as exc:
+                logger.warning("Ignoring unreadable cached model {}: {!r}", key, exc)
+        self._count("model", key, model is not None)
+        return model
+
+    def put_model(self, key: str, model: object, meta: dict[str, JsonValue] | None = None) -> Path | None:
+        """Store a fitted model (no-op unless ``models=True``)."""
+        if not self.models:
+            return None
+        return save_model(model, self.model_path(key), meta)
+
     def clear(self, disk: bool = False) -> None:
         """Forget everything in memory, and on disk too if ``disk``."""
         self._memory.clear()
+        self._sizes.clear()
         if disk and self.directory.exists():
             import shutil
 

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -15,6 +17,22 @@ from har_datasets.core.types import Float32Array, FloatArray, IntArray, StrArray
 
 
 @dataclass(frozen=True, eq=False)
+class View:
+    """One extra time scale of a set of :class:`Windows` (row ``i`` is the same tick as ``Windows.X[i]``).
+
+    Attributes:
+        X: ``(n_windows, n_channels, n_timesteps)`` float32 at this scale's own length and sampling rate.
+        fs: Sampling rate of ``X`` (long scales are often decimated).
+        offset: Start of this scale's windows relative to ``Windows.start``, in seconds (negative when the
+            scale reaches further into the past, as end-aligned context windows do).
+    """
+
+    X: Float32Array
+    fs: float
+    offset: float = 0.0
+
+
+@dataclass(frozen=True, eq=False)
 class Windows:
     """Windowed data.
 
@@ -22,6 +40,11 @@ class Windows:
     * ``y``: ``(n_windows,)`` string labels
     * ``subjects`` / ``sessions`` / ``start``: provenance of each window (``start`` in seconds)
     * ``groups``: alias of ``subjects``, pass it to scikit-learn group-aware splitters
+
+    Multi-scale windows (from a :class:`~har_datasets.flows.Ticker`) carry several time scales of the same
+    ticks: ``X`` is the scale named ``scale`` (the one labels are computed on) and ``views`` holds the
+    others, row-aligned with ``X``. :meth:`view` turns any scale into plain windows, so everything that
+    accepts windows accepts each scale.
     """
 
     X: Float32Array
@@ -35,13 +58,20 @@ class Windows:
     classes: tuple[str, ...]
     dataset: str
     splits: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    #: name of the time scale of ``X`` (``""`` for plain windows, e.g. ``"1s"`` for multi-scale ones)
+    scale: str = ""
+    #: the other time scales of the same rows, by name (empty for plain windows)
+    views: Mapping[str, View] = field(default_factory=dict)
     #: provenance hash (see :mod:`har_datasets.core.cache`); subsets and copies do not inherit it
     fingerprint: str | None = field(default=None, init=False, compare=False, repr=False)
+    #: how the windows were made, as JSON (the flow or pool and its source); recorded in evaluation reports
+    recipe: str | None = field(default=None, init=False, compare=False, repr=False)
 
-    def with_fingerprint(self, fingerprint: str | None) -> Windows:
-        """A shallow copy carrying ``fingerprint`` (arrays are shared, not copied)."""
+    def with_fingerprint(self, fingerprint: str | None, recipe: str | None = None) -> Windows:
+        """A shallow copy carrying ``fingerprint`` and ``recipe`` (default: keep this one's); arrays are shared."""
         out = replace(self)
         object.__setattr__(out, "fingerprint", fingerprint)
+        object.__setattr__(out, "recipe", recipe if recipe is not None else self.recipe)
         return out
 
     def save(self, path: str | Path) -> Path:
@@ -49,8 +79,7 @@ class Windows:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp.npz")
-        np.savez(
-            tmp,
+        arrays: dict[str, Any] = dict(
             X=self.X,
             y=self.y,
             subjects=self.subjects,
@@ -64,7 +93,14 @@ class Windows:
             split_names=np.array(list(self.splits), dtype=str),
             split_values=np.array([",".join(v) for v in self.splits.values()], dtype=str),
             fingerprint=np.array(self.fingerprint or ""),
+            recipe=np.array(self.recipe or ""),
+            scale=np.array(self.scale),
+            view_names=np.array(list(self.views), dtype=str),
+            view_fs=np.array([v.fs for v in self.views.values()], dtype=np.float64),
+            view_offsets=np.array([v.offset for v in self.views.values()], dtype=np.float64),
+            **{f"view_{i}": v.X for i, v in enumerate(self.views.values())},
         )
+        np.savez(tmp, **arrays)
         tmp.replace(path)
         return path
 
@@ -86,9 +122,19 @@ class Windows:
                 splits={
                     str(k): tuple(str(v).split(",")) for k, v in zip(z["split_names"], z["split_values"], strict=True)
                 },
+                scale=str(z["scale"]) if "scale" in z else "",
+                views={
+                    str(name): View(X=z[f"view_{i}"], fs=float(fs), offset=float(offset))
+                    for i, (name, fs, offset) in enumerate(
+                        zip(z["view_names"], z["view_fs"], z["view_offsets"], strict=True)
+                    )
+                }
+                if "view_names" in z
+                else {},
             )
             fingerprint = str(z["fingerprint"]) if "fingerprint" in z else ""
-        return w.with_fingerprint(fingerprint or None)
+            recipe = str(z["recipe"]) if "recipe" in z else ""
+        return w.with_fingerprint(fingerprint or None, recipe or None)
 
     @property
     def groups(self) -> StrArray:
@@ -104,6 +150,67 @@ class Windows:
     def n_timesteps(self) -> int:
         """Window length in samples."""
         return int(self.X.shape[2])
+
+    @property
+    def end(self) -> FloatArray:
+        """End time of each window of ``X`` in seconds (for end-aligned multi-scale windows: the tick)."""
+        out: FloatArray = self.start + self.n_timesteps / self.fs
+        return out
+
+    @cached_property
+    def sequences(self) -> FloatArray:
+        """``(n, 2)``: each window's recording (one code per subject and session) and start time in seconds.
+
+        Sequence models take it as ``sequences=`` to put windows in time order (the runner passes it to every
+        estimator whose ``fit`` accepts it; see :mod:`har_datasets.models.sequence`).
+        """
+        from har_datasets.core.sequences import recording_codes
+
+        return np.column_stack([recording_codes(self.subjects, self.sessions), self.start]).astype(np.float64)
+
+    def labelled(self) -> Windows:
+        """Only the windows with a label (those kept with ``keep_unlabelled`` have label ``""``)."""
+        keep = self.y != ""
+        if keep.all():
+            return self
+        out = self[keep]
+        if self.fingerprint is None:
+            return out
+        from har_datasets.core.cache import derive
+
+        return out.with_fingerprint(derive(self.fingerprint, "labelled"), self.recipe)
+
+    @property
+    def scales(self) -> tuple[str, ...]:
+        """Names of every time scale: ``scale`` (that of ``X``) first, then the extra ``views``."""
+        return (self.scale, *self.views)
+
+    def view(self, name: str) -> Windows:
+        """The windows of one time scale as plain windows (same rows, labels and subjects; no extra views).
+
+        Args:
+            name: One of :attr:`scales`.
+
+        Returns:
+            Single-scale windows. A fingerprinted input gives a fingerprinted view, so per-scale features cache.
+
+        Raises:
+            KeyError: If there is no such scale.
+        """
+        if name == self.scale:
+            if not self.views:
+                return self
+            out = replace(self, views={})
+        elif name in self.views:
+            v = self.views[name]
+            out = replace(self, X=v.X, fs=v.fs, start=self.start + v.offset, scale=name, views={})
+        else:
+            raise KeyError(f"No time scale {name!r}; available: {list(self.scales)}")
+        if self.fingerprint is None:
+            return out
+        from har_datasets.core.cache import derive
+
+        return out.with_fingerprint(derive(self.fingerprint, f"view:{name}"), self.recipe)
 
     def __len__(self) -> int:
         return int(self.X.shape[0])
@@ -122,14 +229,62 @@ class Windows:
             classes=self.classes,
             dataset=self.dataset,
             splits=self.splits,
+            scale=self.scale,
+            views={k: View(X=v.X[idx], fs=v.fs, offset=v.offset) for k, v in self.views.items()},
         )
 
     def __repr__(self) -> str:
+        scales = ""
+        if self.views:
+            shapes = {self.scale: self.X.shape[1:], **{k: v.X.shape[1:] for k, v in self.views.items()}}
+            scales = ", scales={" + ", ".join(f"{k!r}: {s}" for k, s in shapes.items()) + "}"
         return (
             f"Windows({self.dataset!r}, X={self.X.shape}, classes={len(np.unique(self.y))}, "
-            f"subjects={len(np.unique(self.subjects))}, fs={self.fs:g}Hz)"
+            f"subjects={len(np.unique(self.subjects))}, fs={self.fs:g}Hz{scales})"
         )
 
     def class_counts(self) -> pd.Series:
         """Number of windows per class."""
         return pd.Series(self.y).value_counts().sort_index()
+
+
+def concat_windows(parts: list[Windows], dataset: str) -> Windows:
+    """Stack windows with the same channels, sampling rate and time scales (e.g. of several datasets).
+
+    Sessions are renumbered so that every (subject, session) pair stays distinct; classes are unioned. The result
+    has no fingerprint (set one with :meth:`Windows.with_fingerprint` if it is reproducible).
+
+    Raises:
+        ValueError: If the parts differ in channels, sampling rate, window length or scales.
+    """
+    if not parts:
+        raise ValueError("Nothing to concatenate")
+    first = parts[0]
+    for w in parts[1:]:
+        if w.channel_names != first.channel_names or w.fs != first.fs or w.X.shape[2] != first.X.shape[2]:
+            raise ValueError(f"Cannot stack {w!r} with {first!r}: channels, sampling rate or length differ")
+        if w.scale != first.scale or list(w.views) != list(first.views):
+            raise ValueError("Cannot stack windows with different time scales")
+    offsets = np.cumsum([0, *[int(w.sessions.max()) + 1 if len(w) else 0 for w in parts[:-1]]])
+    views = {
+        name: View(
+            X=np.concatenate([w.views[name].X for w in parts]),
+            fs=v.fs,
+            offset=float(np.average([w.views[name].offset for w in parts], weights=[len(w) for w in parts])),
+        )
+        for name, v in first.views.items()
+    }
+    return Windows(
+        X=np.concatenate([w.X for w in parts]),
+        y=np.concatenate([w.y for w in parts]),
+        subjects=np.concatenate([w.subjects for w in parts]),
+        sessions=np.concatenate([w.sessions + o for w, o in zip(parts, offsets, strict=True)]).astype(np.int32),
+        start=np.concatenate([w.start for w in parts]),
+        purity=np.concatenate([w.purity for w in parts]),
+        fs=first.fs,
+        channels=first.channels,
+        classes=tuple(sorted({c for w in parts for c in w.classes})),
+        dataset=dataset,
+        scale=first.scale,
+        views=views,
+    )

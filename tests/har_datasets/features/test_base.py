@@ -5,6 +5,7 @@ import pytest
 
 from har_datasets import features as F
 from har_datasets.features import (
+    EXTRACTORS,
     CepstralFeatures,
     ComplexityFeatures,
     EMDFeatures,
@@ -14,6 +15,7 @@ from har_datasets.features import (
     SensorNormFeatures,
     TemporalFeatures,
     WaveletFeatures,
+    WindowFeatures,
 )
 
 FS = 50.0
@@ -75,3 +77,40 @@ def test_extractor_shapes_and_names(extractor, sines):
     assert F.shape == (10, len(names))
     assert np.isfinite(F).all()
     assert len(set(names)) == len(names)
+
+
+@pytest.mark.parametrize("kind", sorted(EXTRACTORS))
+@pytest.mark.parametrize("chunk_windows", [1, 3, 7])
+def test_chunked_transform_is_identical(kind, chunk_windows, monkeypatch):
+    rng = np.random.default_rng(1)
+    X = rng.standard_normal((23, 6, 64)).astype(np.float32)
+    X[4] = 0.0  # a constant window (zero variance)
+    X[9, 2] = 5.0  # a constant channel
+    extractor = F.Extractor(kind=kind).build(fs=FS, channel_names=NAMES)
+    monkeypatch.setattr(WindowFeatures, "chunk_bytes", None)
+    whole = extractor.fit_transform(X)
+    monkeypatch.setattr(WindowFeatures, "chunk_bytes", chunk_windows * 6 * 64 * 8)
+    assert extractor._chunk_windows(6, 64) == chunk_windows
+    chunked = extractor.fit_transform(X)
+    np.testing.assert_array_equal(chunked, whole)
+    # and each window's features do not depend on the other windows transformed with it
+    np.testing.assert_array_equal(extractor.transform(X[5:6]), whole[5:6])
+
+
+def test_transform_accepts_float32_without_modifying_input(noise):
+    X = noise.astype(np.float32)
+    before = X.copy()
+    out = F.Flatten().fit_transform(X)
+    assert out.dtype == np.float64
+    out[:] = np.nan
+    np.testing.assert_array_equal(X, before)
+    assert F.StatisticalFeatures().fit(X).transform(X[:0]).shape == (0, 4 * 20)
+    with pytest.raises(ValueError):
+        F.StatisticalFeatures().fit(X[0])
+
+
+def test_correlation_matches_numpy(noise):
+    out = F.CorrelationFeatures().fit_transform(noise)
+    iu = np.triu_indices(noise.shape[1], k=1)
+    expected = np.stack([np.corrcoef(w)[iu] for w in noise])
+    np.testing.assert_allclose(out, expected, atol=1e-12)

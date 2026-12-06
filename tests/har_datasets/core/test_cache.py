@@ -74,3 +74,15 @@ def test_cached_features_match_pipeline(home, windows):
     by_name = fit_evaluate(windows, classifier, strategy="kfold-2", features="statistical", cache=cache).summary()
     assert np.isclose(direct.loc["accuracy", "mean"], precomputed.loc["accuracy", "mean"])
     assert np.isclose(by_name.loc["accuracy", "mean"], precomputed.loc["accuracy", "mean"])
+
+
+def test_memory_level_is_bounded_in_bytes(windows):
+    small = windows[:10].with_fingerprint("a")
+    other = windows[10:20].with_fingerprint("b")
+    cache = Cache(persist="none", memory_bytes=small.X.nbytes + small.y.nbytes + 1)
+    cache.put_windows(small)
+    assert cache.get_windows("a") is small
+    cache.put_windows(other)  # evicts the older one
+    assert cache.get_windows("a") is None and cache.get_windows("b") is other
+    cache.put_windows(windows.with_fingerprint("big"))  # larger than the limit: never held
+    assert cache.get_windows("big") is None

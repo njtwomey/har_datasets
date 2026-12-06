@@ -33,3 +33,21 @@ def test_sklearn_compatible_splits(windows):
 
     scores = cross_val_score(build_model("logreg_ecdf"), windows.X, windows.y, cv=splits.loso(windows))
     assert scores.mean() > 0.9
+
+
+def test_folds_are_data(dataset, windows, tmp_path):
+    folds = splits.Folds.make(windows, "kfold-2")
+    assert folds == splits.Folds.make(dataset, "kfold-2")  # from the dataset or its windows: the same folds
+    assert splits.Folds.load(folds.save(tmp_path / "folds.json")) == folds
+    a = folds.splits(windows)
+    b = splits.get_splits(windows, "kfold-2")
+    for (tr_a, te_a), (tr_b, te_b) in zip(a, b, strict=True):
+        np.testing.assert_array_equal(te_a, te_b)
+        np.testing.assert_array_equal(tr_a, tr_b)
+    # a subject missing from these windows: its fold is skipped, the others keep their numbers
+    loso = splits.Folds.make(dataset, "loso")
+    fewer = windows[windows.subjects != "0"]
+    indexed = loso.indexed_splits(fewer)
+    assert [i for i, _ in indexed] == [1, 2, 3]
+    with pytest.raises(KeyError):
+        splits.Folds.make(windows, "predefined-nope")

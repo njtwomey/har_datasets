@@ -16,7 +16,8 @@ scikit-learn feature extraction, PyTorch Lightning models and subject-wise bench
 
 ```bash
 uv sync                 # core
-uv sync --all-extras    # + torch / lightning for the deep models
+uv sync --extra viz     # + matplotlib for har_datasets.viz
+uv sync --all-extras    # + torch / lightning for the deep models, and viz
 ```
 
 ## Quick start
@@ -100,8 +101,9 @@ load(name) ─► HARDataset ─► Step ─► Step ─► ... ─► Window �
 | anything else | `Apply(function="my_pkg.module:fn", params={...})`, which calls any importable `fn(ds, **params)` |
 
 **Standard flows** are available by name: `get_flow("standard")` (acc + gyro, 50 Hz, 2.56 s / 50%),
-`acc_only`, `body_gravity`, `orientation_invariant`, `coarse` (coarse labels for cross-dataset work) and
-`free_living` (30 Hz, 10 s windows). Use one as-is or adapt it with `flow.model_copy(update=...)`.
+`acc_only`, `body_gravity`, `orientation_invariant`, `coarse` (coarse labels for cross-dataset work), `multiscale` (a 1 s ticker with
+1 s / 5 s / 20 s windows, see below) and `free_living` (30 Hz, 10 s windows). Use one as-is or adapt it with
+`flow.model_copy(update=...)`.
 
 The same pipeline can be written three equivalent ways:
 
@@ -149,6 +151,77 @@ spec = FeatureSet(extractors=[Extractor(kind="statistical"), Extractor(kind="spe
 union = spec.build(fs=50, channel_names=windows.channel_names)
 ```
 
+## Multi-scale windows: a ticker
+
+Some things happen fast (a step, a gesture) and some slowly (a commute, a posture held for minutes). A
+`Ticker` anchors windows of several lengths to one clock: every `every` seconds it cuts one window per scale,
+all ending at the tick, so each row sees the last second, the last five and the last twenty at once.
+
+```
+                                               tick (every 1 s)
+                                                        │
+ 20 s @ 10 Hz  [========================================]
+  5 s @ 50 Hz                                [==========]
+  1 s @ 50 Hz                                        [==]
+ ───────────────────────────────────────────────────────┴──► time
+```
+
+One row per tick: `X` is the 1 s window (labels come from it); `views["5s"]` and `views["20s"]` hold the
+context for the same moment.
+
+```python
+from har_datasets.flows import Flow, Resample, Scale, Select, Ticker
+
+flow = Flow(
+    steps=[Select(modalities=["acc"]), Resample(fs=50)],
+    window=Ticker(every=1.0, scales=[1, 5, Scale(size=20, fs=10)]),   # long scales can be decimated
+)
+w = flow(ds)                    # Windows(..., scales={'1s': (3, 50), '5s': (3, 250), '20s': (3, 200)})
+w.X                             # the 1 s windows (the label scale; default: the shortest)
+w.views["20s"].X                # the 20 s windows of the same ticks, at 10 Hz
+w.view("5s")                    # any scale as plain Windows: everything that takes windows takes it
+
+# features per scale, side by side ("1s/...", "5s/...", "20s/..."), each scale cached on its own
+hd.fit_evaluate(w, LogisticRegression(), features={"1s": "hand_crafted", "5s": "statistical", "20s": "statistical"})
+```
+
+* `align="end"` (default) uses only the past, as an online system would; `"center"` and `"start"` are also
+  available. `label="anchor"` labels a tick by the activity at the tick instead of the label window's mode,
+  and `label_scale="5s"` labels by another scale.
+* Ticks whose longest window does not fit in the session are dropped (the first 20 s of each session above);
+  `pad=True` keeps them, repeating the session's edge values.
+* A one-scale `Ticker(every=1.28, scales=[2.56], align="start")` produces exactly `Window(size=2.56, step=1.28)`.
+* Models without `features=` (and per-fold feature transformers) see `X` only. Multi-branch deep models
+  over all scales are not built in yet.
+
+## Pooling datasets
+
+A `Pool` does for many datasets what a `Flow` does for one. Every member is brought into a common space: the
+same body sites, sensors, sampling rate and label vocabulary, via `hd.harmonise`. Members go through the same
+steps and are windowed alike, then stacked. Subjects become `<dataset>:<subject>`, so they stay distinct.
+
+```python
+from har_datasets.flows import Pool, Window
+
+pool = Pool(sites=["wrist"], modalities=["acc"], fs=25, window=Window(size=2.56, step=1.28, keep_unlabelled=True))
+P = pool(cache=cache)                    # every prepared dataset with a wrist accelerometer
+target = pool.member("pamap2", cache=cache).labelled()
+
+learned = hd.fit_features(target, SparseCodingFeatures(fs=25), folds, pretrain=P)   # learn from everything
+lodo = hd.fit_evaluate(pool.model_copy(update={"classes": "common"})().labelled(), model,
+                       features="hand_crafted", strategy="lodo")                     # leave one dataset out
+```
+
+* `datasets="all"` (the default) takes every dataset already downloaded that has the sites. Datasets without
+  them are skipped with a note, as is one that only re-labels another's recordings (`opportunity_gestures`).
+  `max_hours` caps each member.
+* Each member's windows are fingerprinted and cached on their own, so adding a dataset only processes that one.
+* `Window(keep_unlabelled=True)` keeps unlabelled windows (label `""`), useful for unsupervised pre-training;
+  `windows.labelled()` drops them again.
+* Harmonising covers units, sampling rates, sites and labels, but not sensor orientation. Wrist axes differ
+  between datasets, and in `notebooks/09_pooled_data.ipynb` neither pre-training on the pool nor training on
+  other datasets (`lodo`) does well.
+
 ## Caching
 
 Every dataset from the registry carries a **fingerprint**: a hash of its name, builder version and pinned
@@ -171,6 +244,12 @@ b(ds, cache=cache)                                   # resumes after SeparateGra
 * `compute_features(windows, features, cache)` computes features once for all windows. Extractors are
   stateless per window, so `fit_evaluate(windows, classifier, features=F)` reuses them across every fold without
   leakage. The benchmark does this automatically.
+* `Cache(models=True)` also stores every fold's **fitted model**, keyed by the data (windows and features),
+  the model's parameters and the fold's training subjects. Repeating an identical fit loads it instead of
+  refitting, and `evaluation.model(fold, cache)` reloads one. Models are saved with
+  `hd.save_model` / `hd.load_model`: a class with `save(directory)` and a classmethod `load(directory)`
+  stores itself (native checkpoints), anything else is pickled with joblib, and a `model.json` manifest records
+  the class, library versions and what it was trained on. Only load pickles you wrote.
 
 ## Features
 
@@ -194,6 +273,34 @@ Every extractor maps `(n, channels, time)` to a 2D matrix with readable names
 
 Presets: `hand_crafted` (fast, strong default), `comprehensive` (everything except EMD), and one per family.
 Use them with `make_features(name, fs)`, or compose extractors directly.
+
+### Learned features
+
+`SparseCodingFeatures` (a dictionary of short multichannel atoms; scikit-learn only) and
+`models.deep.ConvAutoencoderFeatures` (the code of a 1D convolutional autoencoder; `torch` extra) are fitted to
+data, so they are part of the model. `hd.fit_features` fits one per outer fold, on that fold's training subjects
+only, and `fit_evaluate` uses fold *k*'s extractor for fold *k*:
+
+```python
+folds = hd.Folds.make(ds, "kfold-5")
+sc = hd.fit_features(windows, SparseCodingFeatures(fs=windows.fs), folds, cache=hd.Cache(models=True))
+a = hd.fit_evaluate(windows, LogisticRegression(), features=sc)        # strategy defaults to sc's folds
+b = hd.fit_evaluate(windows, RandomForestClassifier(), features=sc)    # same dictionaries, not refitted
+c = hd.fit_evaluate(windows, LogisticRegression(), features=sc.with_columns(*compute_features(windows, "hand_crafted")))
+```
+
+* Any number of classifiers reuse the fitted extractors. With `Cache(models=True)` a later session loads them
+  (keyed by windows, extractor settings and training subjects).
+* `fit_evaluate` raises if the folds or windows differ from the ones the extractors were fitted for, so a
+  representation is never tested on subjects it saw.
+* **Per time scale:** for multi-scale windows, pass `{"1s": SparseCodingFeatures(...), "20s": ...}`. Each
+  scale gets its own extractor, and the features sit side by side.
+* **Pre-training on more data:** `hd.fit_features(windows, extractor, folds, pretrain=P)` fits fold *k*'s
+  extractor, without labels, on other windows in the same layout, minus fold *k*'s test subjects. Typically `P`
+  is a pool of many datasets, unlabelled windows included (see [Pooling datasets](#pooling-datasets)).
+* `notebooks/06_learned_features.ipynb` walks through both extractors on `uci_har`;
+  `notebooks/09_pooled_data.ipynb` pre-trains them on a pool. For `mhealth` that does not help, probably
+  because wrist orientation differs between datasets.
 
 ## Models: bring your own, and tune them
 
@@ -259,10 +366,50 @@ hd.fit_evaluate(windows, model=clf, strategy="loso")
 `HARDataModule` and `HARClassifierModule` can also be used directly with a `lightning.Trainer`
 (see `src/demo/deep_learning.py`). Early stopping uses a validation split taken from the training subjects.
 
+### Sequence models
+
+Windows of one recording are not independent: activities last, and some follow others. A sequence model labels
+a whole chain of windows (consecutive windows of one session; a chain breaks where windows are missing) jointly.
+
+```python
+from har_datasets.models import LinearChainCRF, TwoStageClassifier
+
+base = make_pipeline(StandardScaler(), LogisticRegression(max_iter=1000))
+crf = TwoStageClassifier(base)                       # classifier, then a CRF on its probabilities
+hmm = TwoStageClassifier(base, second="hmm")         # baseline: plain HMM smoothing of the same probabilities
+r = hd.fit_evaluate(windows, crf, features="hand_crafted", strategy=folds)
+```
+
+* `TwoStageClassifier` follows Hoefel and Elkan's two-stage SVM/CRF (CIKM 2008). Stage 1 is any classifier
+  with `predict_proba`. The CRF learns how far to trust those probabilities (an inverse temperature, or a
+  matrix with `unary="linear"`, optionally the features too with `use_features=True`) and how activities follow
+  each other. It is trained on stage-1 probabilities for windows stage 1 was **not** fitted on, from an inner
+  split by subject of the training fold; stage 1 is then refitted on the whole training fold.
+* `LinearChainCRF` is a CRF directly on the features. Both are numpy/scipy: exact forward-backward, Viterbi
+  decoding (`predict`), marginals (`predict_proba`), L-BFGS training.
+* They are ordinary scikit-learn classifiers whose `fit` / `predict` also take `sequences=`
+  (`windows.sequences`: each window's recording and start time). `fit_evaluate` passes it to any model whose
+  `fit` accepts it, so folds, caching and comparisons work unchanged.
+* `notebooks/07_sequence_models.ipynb` compares them on a scripted dataset (`mhealth`) and a free-living one
+  (`harth`). On `harth`, plain HMM smoothing beats the learned CRF, which over-smooths short activities, so
+  compare against `second="hmm"`.
+
 ## Evaluation and results
 
 * **Strategies:** `loso`, `kfold-<k>` (subject-wise), `predefined` (the dataset's official split) and
   `holdout` (30% of subjects). Splits are `(train, test)` index pairs, compatible with scikit-learn's `cv=`.
+* **Fixed folds.** `hd.Folds` is a strategy made concrete: the held-out subjects of every fold, as data. Make
+  them once (from the dataset, so every flow of it gets the same ones), save them, and pass them as `strategy=`
+  to every experiment you want to compare fold by fold. `evaluation.fold_subjects` gives the folds an earlier
+  run used. A fold whose subjects have no windows (dropped by a flow) is skipped and the others keep their
+  numbers.
+
+  ```python
+  folds = hd.Folds.make(ds, "kfold-5")
+  folds.save(hd.results_dir("pamap2_folds.json"))
+  a = hd.fit_evaluate(windows_a, model, features="hand_crafted", strategy=folds)
+  b = hd.fit_evaluate(windows_b, model, features="hand_crafted", strategy=a.fold_subjects)
+  ```
 * **Validation is nested.** Tuning and early stopping only ever see the training fold, split by subject.
 * **Everything is measured once and stored.** `fit_evaluate` returns an `Evaluation`. It holds a typed
   `EvaluationReport` (pydantic, written as `results.json`) and every out-of-fold prediction with class
@@ -271,6 +418,8 @@ hd.fit_evaluate(windows, model=clf, strategy="loso")
 ```
 EvaluationReport
 ├── strategy, classes, schema_version
+├── provenance: dataset, windows fingerprint and recipe (the flow or pool), features, model, package
+│               versions, time
 ├── folds[]: fold, train_subjects, test_subjects, n_train, n_test, fit/predict seconds,
 │            best_params, best_inner_score, report
 ├── pooled: report on all out-of-fold predictions together
@@ -285,7 +434,10 @@ report
 ├── per_class: {class: support, predicted, tp, fp, fn, tn, precision, recall, specificity, F1, Jaccard,
 │               AUROC, average precision, Brier}
 ├── confusion: labels, counts, row-normalised, column-normalised
-└── calibration: reliability bins (count, confidence, accuracy), ECE, MCE
+├── calibration: reliability bins (count, confidence, accuracy), ECE, MCE
+└── segments: the predictions over time: segments, over-segmentation, switches per minute, edit score,
+              segmental F1 at IoU 0.1 / 0.25 / 0.5, Ward et al.'s event errors (fragmented, merged,
+              deleted, inserted)
 ```
 
 ```python
@@ -298,7 +450,57 @@ r.pooled.confusion.frame("true")                # row-normalised contingency tab
 
 Undefined values (recall of a class a test subject never performed, AUROC with one class) are `null`, never
 NaN. Macro and weighted averages run over the classes present in the true labels. Every number comes from
-`har_datasets.evaluation.metrics.compute_report`.
+`har_datasets.evaluation.metrics.compute_report` (window metrics) and `har_datasets.evaluation.timeline`
+(segment metrics: per-window scores cannot tell flickering predictions from slightly late ones). Reports
+written before provenance and segments existed (schema version 1) still load.
+
+### Comparing methods statistically
+
+`hd.compare` tests whether differences are real. It covers one model in different settings, several models on
+one dataset, and several models on several datasets:
+
+```python
+c = hd.compare({"logistic": a, "forest": b, "two-stage CRF": r})          # one dataset: paired by subject
+c = hd.compare({"pamap2": {...}, "mhealth": {...}, "harth": {...}})        # several datasets: ranks (Demšar)
+c.summary_frame()      # mean, sd, median and mean rank per method
+c.omnibus              # Friedman (with Iman-Davenport F and Kendall's W), for three or more methods
+c.table()              # every pair: mean difference with bootstrap CI, Wilcoxon (or t) test, effect size,
+                       # wins / ties / losses, Holm-adjusted p-value
+viz.plot_critical_difference(c); viz.plot_differences(c); viz.plot_paired(c)
+```
+
+* By default a block is a subject: scores are recomputed per subject from the saved predictions, so this works
+  for k-fold too. `unit="fold"` and `unit="dataset"` (the default with several datasets) are also available.
+  So is the Nadeau-Bengio corrected t-test for folds (`test="corrected_ttest"`).
+* Pairing is checked: methods compared on one dataset must have been tested on the same subjects (or folds).
+* `c.frame()` is the long `dataset, method, block, score` table that statistics packages expect, e.g.
+  `pingouin.friedman(data=c.frame(), dv="score", within="method", subject="block")`. Pingouin is not a
+  dependency (it is GPL-3.0); notebook 08 uses it as a cross-check.
+* `Comparison` is typed and saves as JSON like reports.
+
+## Plots
+
+`har_datasets.viz` (the `viz` extra) draws the usual pictures in one consistent style. Each function takes an
+optional `ax` and returns it (or a figure), so plots drop into your own layouts.
+
+```python
+from har_datasets import viz
+
+viz.plot_session(ds, session=0, duration=120)        # signals over the activity timeline
+viz.plot_class_durations(ds)                         # labelled time per activity
+viz.plot_window(w, index=500)                        # every time scale of a multi-scale row, one time axis
+viz.plot_embedding(F, w.y, classes=w.classes)        # PCA / t-SNE of features, one panel per activity
+viz.plot_confusion(result)                           # row-normalised contingency table
+viz.plot_reliability(result)                         # calibration, with windows per confidence bin
+viz.plot_per_class(result, "f1")                     # mean ± sd over folds, best first
+viz.plot_comparison({"1 s": a, "1 s + 5 s + 20 s": b})
+viz.plot_class_delta(a, b, labels=("1 s", "1 s + 5 s + 20 s"))   # which activities gained or lost
+viz.plot_timeline({"logistic": a, "two-stage CRF": b})          # true and predicted activities over time
+viz.plot_critical_difference(hd.compare({...}))      # mean ranks, with groups not significantly different
+```
+
+A class keeps its colour from plot to plot (pass the dataset's `classes`). Past eight classes, colours repeat
+with a hatch texture rather than inventing new hues, and every multi-series plot has a legend.
 
 ## Configuration
 
@@ -306,7 +508,7 @@ Settings come from environment variables or a `.env` file (see `.env.example`):
 
 | variable | default | meaning |
 |---|---|---|
-| `HAR_DATA_HOME` | `./.data_caches` | everything written: `catalogue/{raw,processed}/<name>`, `cache/`, `results/` |
+| `HAR_DATA_HOME` | `.data_caches` | everything written: `catalogue/{raw,processed}/<name>`, `cache/`, `results/`. Unset, the first `.data_caches` in the working directory or a parent is used, so notebooks in a sub-folder find the project's data |
 | `HAR_LOG_LEVEL` | `INFO` | level used by `enable_logging()` |
 | `HAR_LOG_FILE` | unset | also log to this file |
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -23,6 +23,8 @@ if TYPE_CHECKING:
 
 FORMAT_VERSION = 1
 UNLABELLED = -1
+#: :meth:`HARDataset.save` writes whole sessions into row groups of about this many rows, one row group at a time
+ROW_GROUP_ROWS = 2**20
 
 
 @dataclass(frozen=True, eq=False)
@@ -255,20 +257,26 @@ class HARDataset:
         return pd.concat(frames, ignore_index=True)
 
     def save(self, directory: str | Path) -> Path:
-        """Write ``data.parquet`` (long format, zstd) and ``dataset.json`` (metadata) into ``directory``."""
+        """Write ``data.parquet`` (long format, zstd) and ``dataset.json`` (metadata) into ``directory``.
+
+        The table has columns ``subject`` (string), ``session`` (int32), ``label`` (int16) and one float32
+        column per channel. It is written a few sessions (one row group) at a time, so saving needs little
+        memory beyond the dataset itself.
+        """
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
-        lengths = np.array([len(s) for s in self.sessions], dtype=np.int64)
-        table = {
-            "subject": pa.array(np.repeat([s.subject for s in self.sessions], lengths)),
-            "session": pa.array(np.repeat(np.arange(len(self.sessions), dtype=np.int32), lengths)),
-            "label": pa.array(np.concatenate([s.labels for s in self.sessions]).astype(np.int16)),
-        }
-        data = np.concatenate([s.data for s in self.sessions], axis=0)
-        for j, name in enumerate(self.channel_names):
-            table[name] = pa.array(np.ascontiguousarray(data[:, j]))
+        schema = pa.schema(
+            [
+                ("subject", pa.string()),
+                ("session", pa.int32()),
+                ("label", pa.int16()),
+                *((name, pa.float32()) for name in self.channel_names),
+            ]
+        )
         tmp = directory / "data.parquet.tmp"
-        pq.write_table(pa.table(table), tmp, compression="zstd")
+        with pq.ParquetWriter(tmp, schema, compression="zstd") as writer:
+            for batch in _row_groups(self.sessions, ROW_GROUP_ROWS):
+                writer.write_table(_sessions_table(batch, self.sessions, schema), row_group_size=ROW_GROUP_ROWS)
         tmp.replace(directory / "data.parquet")
         meta = {
             "format_version": FORMAT_VERSION,
@@ -286,24 +294,33 @@ class HARDataset:
 
     @classmethod
     def load(cls, directory: str | Path) -> HARDataset:
-        """Read a dataset written by :meth:`save`."""
+        """Read a dataset written by :meth:`save`.
+
+        Columns are read one at a time straight into a single ``(n_samples, n_channels)`` float32 array (the
+        sessions are views of it), so peak memory is close to the size of the data itself.
+        """
         directory = Path(directory)
         meta = json.loads((directory / "dataset.json").read_text())
         if meta["format_version"] != FORMAT_VERSION:
             raise ValueError(f"Unsupported format version {meta['format_version']} in {directory}")
         channels = tuple(ChannelSpec(**c) for c in meta["channels"])
-        table = pq.read_table(directory / "data.parquet")
-        session = table["session"].to_numpy()
-        subject = table["subject"].to_numpy(zero_copy_only=False)
-        labels = table["label"].to_numpy()
-        data = np.stack([table[c.name].to_numpy() for c in channels], axis=1).astype(np.float32, copy=False)
-        bounds = np.flatnonzero(np.diff(session)) + 1
-        starts = np.r_[0, bounds]
-        ends = np.r_[bounds, len(session)]
+        with pq.ParquetFile(directory / "data.parquet", read_dictionary=["subject"]) as pf:
+            session = _read_column(pf, "session")
+            n = len(session)
+            bounds = np.flatnonzero(np.diff(session)) + 1
+            starts = np.r_[0, bounds] if n else np.zeros(0, dtype=np.int64)
+            ends = np.r_[bounds, n] if n else np.zeros(0, dtype=np.int64)
+            del session
+            # only each session's first subject value is needed, not one Python string per sample
+            subjects = [str(s) for s in pf.read(columns=["subject"]).column(0).take(pa.array(starts)).to_pylist()]
+            labels = _read_column(pf, "label").astype(np.int16, copy=False)
+            data = np.empty((n, len(channels)), dtype=np.float32)
+            for j, c in enumerate(channels):
+                _read_column(pf, c.name, out=data[:, j])
         smeta = meta.get("session_meta") or [{}] * len(starts)
         sessions = tuple(
-            Session(subject=str(subject[a]), data=data[a:b], labels=labels[a:b], meta=m)
-            for a, b, m in zip(starts, ends, smeta, strict=True)
+            Session(subject=subj, data=data[a:b], labels=labels[a:b], meta=m)
+            for subj, a, b, m in zip(subjects, starts, ends, smeta, strict=True)
         )
         ds = cls(
             name=meta["name"],
@@ -340,6 +357,53 @@ def concat(datasets: Sequence[HARDataset], name: str | None = None, prefix_subje
         classes=classes,
         sessions=tuple(sessions),
     )
+
+
+def _row_groups(sessions: Sequence[Session], rows: int) -> Iterator[list[int]]:
+    """Indices of consecutive sessions grouped into batches of at most ``rows`` samples.
+
+    A session longer than ``rows`` forms a batch of its own (and the parquet writer splits it).
+    """
+    batch: list[int] = []
+    total = 0
+    for i, s in enumerate(sessions):
+        if batch and total + len(s) > rows:
+            yield batch
+            batch, total = [], 0
+        batch.append(i)
+        total += len(s)
+    if batch:
+        yield batch
+
+
+def _sessions_table(indices: Sequence[int], sessions: Sequence[Session], schema: pa.Schema) -> pa.Table:
+    """The long-format table of the sessions at ``indices`` (see :meth:`HARDataset.save`)."""
+    chosen = [sessions[i] for i in indices]
+    lengths = np.array([len(s) for s in chosen], dtype=np.int64)
+    owner = pa.array(np.repeat(np.arange(len(chosen)), lengths))
+    columns = [
+        pa.array([s.subject for s in chosen], pa.string()).take(owner),
+        pa.array(np.repeat(np.asarray(indices, dtype=np.int32), lengths), pa.int32()),
+        pa.array(np.concatenate([s.labels for s in chosen]).astype(np.int16, copy=False), pa.int16()),
+    ]
+    for j in range(len(schema) - 3):
+        column = np.concatenate([s.data[:, j] for s in chosen]).astype(np.float32, copy=False)
+        columns.append(pa.array(column, pa.float32()))
+    return pa.Table.from_arrays(columns, schema=schema)
+
+
+def _read_column(pf: pq.ParquetFile, name: str, out: np.ndarray | None = None) -> np.ndarray:
+    """Read one column of a parquet file as a numpy array, row group by row group into ``out`` if given."""
+    column = pf.read(columns=[name]).column(0)
+    if out is None:
+        return np.asarray(column.to_numpy())
+    offset = 0
+    for chunk in column.chunks:
+        out[offset : offset + len(chunk)] = chunk.to_numpy(zero_copy_only=False)
+        offset += len(chunk)
+    if offset != len(out):
+        raise ValueError(f"Column {name!r} has {offset} rows, expected {len(out)}")
+    return out
 
 
 def _natural_key(s: str) -> list[tuple[int, int, str]]:

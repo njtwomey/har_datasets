@@ -17,7 +17,6 @@ from typing import ClassVar
 
 import numpy as np
 import pandas as pd
-import pooch
 
 from har_datasets.core.config import processed_dir, raw_dir
 from har_datasets.core.dataset import UNLABELLED, HARDataset, Session
@@ -77,6 +76,8 @@ class DatasetBuilder(abc.ABC):
 
     def download(self) -> Path:
         """Fetch (with checksum verification) and extract every file. Returns the extraction root."""
+        import pooch  # only when downloading: it pulls in tqdm.auto, which warns noisily inside Jupyter
+
         self.raw_dir.mkdir(parents=True, exist_ok=True)
         root = self.raw_dir / "extracted"
         done = root / ".complete"
