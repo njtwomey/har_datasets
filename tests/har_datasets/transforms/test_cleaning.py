@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import warnings
 from dataclasses import replace
 
 import numpy as np
+import pytest
 
+import har_datasets as hd
 from har_datasets.core.dataset import UNLABELLED
 from har_datasets.transforms import clip, drop_unlabelled, interpolate_missing, min_duration, trim
 
@@ -66,3 +69,34 @@ def test_cleaning_cuts_every_task_alike(multitask):
     first, second = split.sessions[0], split.sessions[1]
     np.testing.assert_array_equal(first.tasks["location"], s.tasks["location"][:300])
     np.testing.assert_array_equal(second.tasks["location"], s.tasks["location"][450:])
+
+
+def test_interpolate_warns_when_it_drops_a_session_and_its_subject():
+    rng = np.random.default_rng(0)
+    dead = rng.standard_normal((1000, 3)).astype(np.float32)
+    dead[:, 2] = np.nan  # a channel that never recorded: nothing to interpolate from
+    sessions = (
+        hd.Session(subject="1", data=dead, labels=np.zeros(1000, np.int16)),
+        hd.Session(
+            subject="2", data=rng.standard_normal((1000, 3)).astype(np.float32), labels=np.zeros(1000, np.int16)
+        ),
+    )
+    ds = hd.HARDataset(name="p", fs=50.0, channels=tuple(hd.imu("wrist", modalities=("acc",))), classes=("a",),
+                       sessions=sessions)  # fmt: skip
+    with pytest.warns(UserWarning, match=r"dropped 1 session\(s\) of p: session 0 of subject 1 \(20.0 s\): "
+                      r"wrist.acc.z has no finite value. Subject\(s\) \['1'\] have no session left"):  # fmt: skip
+        out = interpolate_missing(ds)
+    assert [s.subject for s in out.sessions] == ["2"]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # gaps it can fill or cut out: no warning
+        interpolate_missing(replace(ds, sessions=sessions[1:]))
+
+
+def test_interpolate_fills_binary_gaps_with_the_nearest_sample(binary_ds):
+    data = binary_ds.sessions[0].data.copy()
+    data[20:30, 3] = np.nan  # the motion sensor switches on at sample 25, in the middle of the gap
+    data[100:103, 0] = np.nan
+    out = interpolate_missing(_with(binary_ds, 0, data=data)).sessions[0].data
+    np.testing.assert_array_equal(out[20:30, 3], [0, 0, 0, 0, 0, 1, 1, 1, 1, 1])
+    assert set(np.unique(out[:, 3]).tolist()) == {0.0, 1.0}
+    np.testing.assert_allclose(out[100:103, 0], np.interp([100, 101, 102], [99, 103], data[[99, 103], 0]), rtol=1e-6)

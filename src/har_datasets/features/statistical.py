@@ -43,6 +43,10 @@ class _Moments:
         scale = np.where(self.std > _EPS, self.std, 1.0)
         return self.centred / scale[..., None]
 
+    @cached_property
+    def z2(self) -> FloatArray:
+        return self.z * self.z
+
     def quantile(self, p: float) -> FloatArray:
         """Linear-interpolated quantile computed from the cached sorted windows."""
         pos = p * (self.X.shape[2] - 1)
@@ -52,7 +56,9 @@ class _Moments:
         return out
 
     def standardised_moment(self, k: int) -> FloatArray:
-        out: FloatArray = np.where(self.std > _EPS, (self.z**k).mean(axis=2), 0.0)
+        """Mean of ``z**k``; the third and fourth from the shared ``z²`` (products, not powers: cheaper)."""
+        zk = self.z2 * self.z if k == 3 else self.z2 * self.z2 if k == 4 else self.z**k
+        out: FloatArray = np.where(self.std > _EPS, zk.mean(axis=2), 0.0)
         return out
 
 
@@ -61,7 +67,9 @@ def _histogram_entropy(m: _Moments, bins: int = 16) -> FloatArray:
     lo, hi = m.sorted[..., :1], m.sorted[..., -1:]
     width = np.where(hi - lo > _EPS, hi - lo, 1.0)
     idx = np.clip(((m.X - lo) / width * bins).astype(np.intp), 0, bins - 1)
-    counts = np.stack([(idx == b).sum(axis=2) for b in range(bins)], axis=2) / m.X.shape[2]
+    n, c, t = idx.shape
+    idx += (np.arange(n * c) * bins).reshape(n, c, 1)  # one run of bins per window and channel: a single bincount
+    counts = np.bincount(idx.ravel(), minlength=n * c * bins).reshape(n, c, bins) / t
     ent = -(counts * np.log(np.where(counts > 0, counts, 1.0))).sum(axis=2) / np.log(bins)
     return np.where((hi - lo)[..., 0] > _EPS, ent, 0.0)
 

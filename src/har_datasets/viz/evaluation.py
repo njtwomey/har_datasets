@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import Literal
 
@@ -11,7 +12,7 @@ from matplotlib.figure import Figure
 from matplotlib.patches import Patch
 
 from har_datasets.evaluation.report import EvaluationReport, Report
-from har_datasets.evaluation.runner import Evaluation
+from har_datasets.evaluation.result import Evaluation
 from har_datasets.viz.style import (
     AXIS,
     BETTER,
@@ -28,6 +29,13 @@ from har_datasets.viz.style import (
 )
 
 type Result = Evaluation | EvaluationReport | Report
+
+#: metrics that lie in [0, 1]; others (log loss, Brier, kappa, MCC, switches per minute, ...) get an axis that fits
+_UNIT_INTERVAL = re.compile(
+    r"accuracy|error_rate|balanced_accuracy|top_\d+_accuracy|g_mean|ece|mce|mean_confidence"
+    r"|(precision|recall|f1|jaccard|specificity|auroc|average_precision)_(macro|micro|weighted)"
+    r"|segment_edit|segment_f1_\d+|events_(fragmented|merged|deleted|inserted)"
+)
 
 
 def _full(result: Result) -> EvaluationReport | None:
@@ -201,7 +209,7 @@ def plot_subjects(
     tested on the same subjects) are drawn as one series each, with subjects ordered by the first. A single
     result also shows its mean over folds as a line.
     """
-    from har_datasets.evaluation.compare import LOWER_IS_BETTER, scores
+    from har_datasets.evaluation.comparison import LOWER_IS_BETTER, scores
 
     single = isinstance(results, Evaluation)
     named: dict[str, Evaluation] = {"result": results} if isinstance(results, Evaluation) else dict(results)
@@ -233,7 +241,11 @@ def plot_subjects(
 def plot_comparison(
     results: Mapping[str, Evaluation | EvaluationReport], metric: str = "f1_macro", *, ax: Axes | None = None
 ) -> Axes:
-    """Several evaluations side by side: mean ± sd of a metric over folds, in the order given (first on top)."""
+    """Several evaluations side by side: mean ± sd of a metric over folds, in the order given (first on top).
+
+    The axis ends just past 1 for metrics that lie in [0, 1] (accuracy, F1, AUROC, ...) and fits the bars for any
+    other (log loss, kappa, ...).
+    """
     names = list(results)
     stats = [(r.report if isinstance(r, Evaluation) else r).across_folds[metric] for r in results.values()]
     means = np.array([s.mean if s.mean is not None else np.nan for s in stats])
@@ -242,16 +254,32 @@ def plot_comparison(
     ys = np.arange(len(names))
     ax.barh(ys, means, height=0.6, color=SERIES[0], xerr=sds,
             error_kw={"ecolor": INK_SECONDARY, "elinewidth": 1, "capsize": 0})  # fmt: skip
+    lo, hi = _bar_span(means, sds, bounded=_UNIT_INTERVAL.fullmatch(metric) is not None)
     for y, m, s in zip(ys, means, sds, strict=True):
         if not np.isnan(m):
-            ax.text(m + s + 0.01, float(y), f"{m:.3f}", va="center", fontsize="small", color=INK_SECONDARY)
+            ax.text(m + s + 0.01 * (hi - lo), float(y), f"{m:.3f}", va="center", fontsize="small", color=INK_SECONDARY)
     ax.set_yticks(ys, names)
     ax.invert_yaxis()
-    ax.set_xlim(0, min(1.12, float(np.nanmax(means + sds)) + 0.15))
+    ax.set_xlim(lo, hi)
     ax.set_xlabel(f"{metric} (mean ± sd over folds)")
     style_axes(ax, grid="x")
     title(ax, f"Comparison: {metric}")
     return ax
+
+
+def _bar_span(means: np.ndarray, sds: np.ndarray, *, bounded: bool) -> tuple[float, float]:
+    """Axis limits that show every bar, its error bar and its value (at most 1.12 for metrics in [0, 1])."""
+    finite = ~np.isnan(means)
+    if not finite.any():
+        return 0.0, 1.0
+    top = float(np.max(means[finite] + sds[finite]))
+    bottom = float(np.min(means[finite] - sds[finite]))
+    if bounded:
+        return 0.0, min(1.12, top + 0.15)
+    lo = bottom if float(np.min(means[finite])) < 0 else 0.0  # below 0 only for a negative bar
+    hi = max(0.0, top)
+    span = (hi - lo) or 1.0
+    return (lo - 0.05 * span if lo < 0 else 0.0), hi + 0.15 * span
 
 
 def plot_class_delta(

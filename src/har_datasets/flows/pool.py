@@ -21,20 +21,27 @@ Uses:
 Datasets without the requested sites or modalities are skipped (with a note), and so is a dataset that only
 re-labels the recordings of another (see :data:`SAME_RECORDINGS`). Each member's windows are cached on their
 own, so adding a dataset to a pool only processes that dataset.
+
+Datasets come with their own licences: pooling warns (``UserWarning``) when the members' licences differ or one of
+them allows non-commercial use only, since what you may do with the pool is limited by the strictest of them.
 """
 
 from __future__ import annotations
 
 import json
+import re
+import warnings
 from collections.abc import Callable
 from dataclasses import replace
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from har_datasets.core.cache import Cache, derive
+from har_datasets.core.cache import Cache
 from har_datasets.core.dataset import HARDataset
+from har_datasets.core.fingerprint import FINGERPRINT_CONTEXT, derive
+from har_datasets.core.selectors import check_names, is_activity
 from har_datasets.core.windows import Windows, concat_windows
 from har_datasets.datasets.registry import get_builder, get_info, list_datasets, load
 from har_datasets.flows.flow import Ticker, Window
@@ -43,7 +50,29 @@ from har_datasets.logging import logger
 from har_datasets.transforms.harmonise import harmonise
 
 #: datasets whose recordings are those of another dataset, re-labelled (pooling both counts the data twice)
-SAME_RECORDINGS = {"opportunity_gestures": "opportunity"}
+SAME_RECORDINGS: dict[str, str] = {}
+#: licences that allow non-commercial use only (Creative Commons NC, the UK's non-commercial licences, ...)
+NON_COMMERCIAL = re.compile(r"\bNC\b|non[- ]?commercial", re.IGNORECASE)
+
+
+def licence_warning(licences: dict[str, str | None]) -> str | None:
+    """What to say about pooling datasets with these licences (dataset -> licence), or None if nothing.
+
+    Example:
+        >>> licence_warning({"a": "CC BY 4.0", "b": "CC BY 4.0"}) is None
+        True
+        >>> "b allows non-commercial use only" in licence_warning({"a": "CC BY 4.0", "b": "CC BY-NC-SA 4.0"})
+        True
+    """
+    distinct = {lic or "unknown" for lic in licences.values()}
+    restricted = [name for name, lic in licences.items() if lic and NON_COMMERCIAL.search(lic)]
+    if len(distinct) <= 1 and not restricted:
+        return None
+    listed = "; ".join(f"{name}: {lic or 'unknown'}" for name, lic in licences.items())
+    parts = [f"The pooled datasets have different licences ({listed})" if len(distinct) > 1 else f"Licence: {listed}"]
+    if restricted:
+        parts.append(f"{', '.join(restricted)} allow{'s' if len(restricted) == 1 else ''} non-commercial use only")
+    return ", and ".join(parts) + ": the pool may only be used as the strictest of them allows"
 
 
 def _cap(ds: HARDataset, hours: float) -> HARDataset:
@@ -69,7 +98,7 @@ def _cap(ds: HARDataset, hours: float) -> HARDataset:
 class Pool(BaseModel):
     """Several datasets in one common space, windowed alike (see the module docstring)."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", ser_json_inf_nan="strings")
 
     description: str = ""
     datasets: list[str] | Literal["all"] = Field(
@@ -85,6 +114,16 @@ class Pool(BaseModel):
     steps: list[AnyStep] = Field(default_factory=list, description="Steps applied to every harmonised member")
     window: Window | Ticker = Window()
     max_hours: float | None = Field(None, gt=0, description="At most this much recording per dataset")
+
+    @field_validator("classes")
+    @classmethod
+    def _known_classes(cls, value: Literal["common"] | list[str] | None) -> Literal["common"] | list[str] | None:
+        """Listed classes must be activities or coarse groups of the vocabulary (a typo would silently drop them)."""
+        if isinstance(value, list):
+            unknown = [c for c in value if not is_activity(c)]
+            if unknown:
+                raise ValueError(f"Unknown classes {unknown}: not activities or coarse groups of the vocabulary")
+        return value
 
     def members(self) -> list[str]:
         """The datasets of the pool: those named, or every prepared one that has the sites and modalities."""
@@ -104,12 +143,23 @@ class Pool(BaseModel):
             raise ValueError(f"No dataset has {self.sites} x {self.modalities}")
         return out
 
-    def _member_spec(self) -> str:
-        return json.dumps(self.model_dump(mode="json", exclude={"description", "datasets", "classes"}))
+    def _member_spec(self, *, key: bool = False) -> dict[str, Any]:
+        """What is applied to every member, as JSON (with ``key``: as cache keys see it)."""
+        exclude = {"description", "datasets", "classes"}
+        context = FINGERPRINT_CONTEXT if key else None
+        spec: dict[str, Any] = self.model_dump(mode="json", exclude=exclude, context=context)
+        return spec
 
-    def member_key(self, name: str) -> str:
-        """Fingerprint of one member's windows (its processed data plus everything applied to it)."""
-        return derive(get_builder(name).fingerprint, f"pool-member|{self._member_spec()}")
+    def member_key(self, name: str, source: str | None = None) -> str:
+        """Fingerprint of one member's windows (its processed data plus everything applied to it).
+
+        Args:
+            name: Dataset name.
+            source: Fingerprint of the member's data (default: that of the registry's builder, as :func:`load` gives).
+        """
+        root = source if source is not None else get_builder(name).fingerprint
+        spec = json.dumps(self._member_spec(key=True), sort_keys=True, separators=(",", ":"))
+        return derive(root, f"pool-member|{spec}")
 
     def member(self, name: str, cache: Cache | None = None, *, loader: Callable[[str], HARDataset] = load) -> Windows:
         """One member's windows, in the pool's layout and with the pool's subject names (``<name>:<subject>``).
@@ -117,26 +167,39 @@ class Pool(BaseModel):
         Args:
             name: Dataset name.
             cache: Optional cache for the windows.
-            loader: How to load a dataset by name (default: :func:`har_datasets.load`).
+            loader: How to load a dataset by name (default: :func:`har_datasets.load`). The cache key derives from
+                the fingerprint of what it returns, so another loader never gets the default loader's windows (nor
+                windows of a loader whose data has no fingerprint: those are not cached).
 
         Returns:
-            Fingerprinted windows (unlabelled ones too if the window keeps them; see :meth:`Windows.labelled`).
+            Windows (unlabelled ones too if the window keeps them; see :meth:`Windows.labelled`), fingerprinted unless
+            the loader's data has no fingerprint.
         """
-        key = self.member_key(name)
-        recipe = json.dumps({"source": name, "pool_member": json.loads(self._member_spec())})
-        if cache is not None and (hit := cache.get_windows(key)) is not None:
+        recipe = json.dumps({"source": name, "pool_member": self._member_spec()})
+        ds: HARDataset | None = None
+        if loader is load:
+            key: str | None = self.member_key(name)
+        else:
+            ds = loader(name)
+            key = self.member_key(name, ds.fingerprint) if ds.fingerprint is not None else None
+            if key is None and cache is not None:
+                logger.warning(
+                    "Pool member {}: the loader's data has no fingerprint, so its windows are not cached", name
+                )
+        if cache is not None and key is not None and (hit := cache.get_windows(key)) is not None:
             return hit.with_fingerprint(key, recipe)
+        raw = ds if ds is not None else loader(name)
+        if self.max_hours is not None:  # before anything else: the rest of the dataset need not be processed
+            raw = _cap(raw, self.max_hours)
         ds = harmonise(
-            [loader(name)], fs=self.fs, sites=self.sites, modalities=self.modalities, labels=self.labels, classes=None
+            [raw], fs=self.fs, sites=self.sites, modalities=self.modalities, labels=self.labels, classes=None
         )[0]
         for step in self.steps:
             ds = step.apply(ds)
-        if self.max_hours is not None:
-            ds = _cap(ds, self.max_hours)
         w = self.window(ds)
         w = replace(w, subjects=np.char.add(f"{name}:", w.subjects.astype(str)), splits={})
         w = w.with_fingerprint(key, recipe)
-        if cache is not None:
+        if cache is not None and key is not None:
             cache.put_windows(w)
         logger.info("Pool member {}: {}", name, w)
         return w
@@ -152,6 +215,9 @@ class Pool(BaseModel):
             The stacked windows.
         """
         names = self.members()
+        message = licence_warning({n: get_info(n).license for n in names})
+        if message:
+            warnings.warn(message, UserWarning, stacklevel=2)
         parts = [self.member(n, cache, loader=loader) for n in names]
         pooled = concat_windows(parts, "pool")
         keep_classes = self._classes(parts)
@@ -160,7 +226,11 @@ class Pool(BaseModel):
             pooled = replace(pooled, y=y, classes=tuple(sorted(keep_classes)))
             if not self.window.keep_unlabelled:
                 pooled = pooled[pooled.y != ""]
-        key = derive(";".join(p.fingerprint or "" for p in parts), json.dumps({"classes": self.classes}))
+        fingerprints = [p.fingerprint for p in parts]
+        key = None
+        if all(fp is not None for fp in fingerprints):
+            classes = sorted(self.classes) if isinstance(self.classes, list) else self.classes
+            key = derive(";".join(str(fp) for fp in fingerprints), json.dumps({"classes": classes}))
         recipe = json.dumps({"source": names, "pool": self.model_dump(mode="json")})
         logger.info("Pool of {} datasets: {}", len(parts), pooled)
         return pooled.with_fingerprint(key, recipe)
@@ -170,4 +240,6 @@ class Pool(BaseModel):
             return None
         if self.classes == "common":
             return set.intersection(*({c for c in np.unique(p.y) if c} for p in parts))
+        present = {c for p in parts for c in p.classes}
+        check_names("classes", self.classes, present, known=is_activity, where="Pool")
         return set(self.classes)

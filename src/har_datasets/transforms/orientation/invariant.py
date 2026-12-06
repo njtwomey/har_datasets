@@ -9,19 +9,12 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 import numpy as np
-from scipy.signal import butter, sosfiltfilt
 
+from har_datasets.core.channels import complete_vectors
 from har_datasets.core.dataset import HARDataset
 from har_datasets.core.info import ChannelSpec
-from har_datasets.transforms.derived import _triads
-
-
-def _gravity(acc: np.ndarray, fs: float, cutoff: float) -> np.ndarray:
-    sos = butter(3, cutoff, "low", fs=fs, output="sos")
-    if len(acc) <= 3 * (2 * len(sos) + 1):
-        return np.repeat(acc.mean(axis=0, keepdims=True), len(acc), axis=0)
-    out: np.ndarray = sosfiltfilt(sos, acc, axis=0)
-    return out
+from har_datasets.transforms._select import require_finite
+from har_datasets.transforms.filters import estimate_gravity
 
 
 def vertical_horizontal(
@@ -37,23 +30,28 @@ def vertical_horizontal(
 
     Returns:
         The dataset with two new channels per sensor.
+
+    Raises:
+        ValueError: If a projected accelerometer has non-finite values (the gravity low-pass would spread them): fill
+            them first with :func:`~har_datasets.transforms.interpolate_missing`.
     """
-    triads = _triads(ds, modalities)
+    triads = [v.indices for v in complete_vectors(ds.channel_names, modalities)]
     if not triads:
         return ds
+    require_finite(ds, [i for idx in triads for i in idx], "vertical_horizontal")
     new = [
-        ChannelSpec(placement=p, modality=m, axis=axis, unit=ds.channels[idx[0]].unit)
-        for (p, m), idx in triads.items()
+        ChannelSpec(placement=c.placement, modality=c.modality, axis=axis, unit=c.unit)
+        for c in (ds.channels[idx[0]] for idx in triads)
         for axis in ("vertical", "horizontal")
     ]
-    dropped = {i for idx in triads.values() for i in idx} if not keep else set()
+    dropped = {i for idx in triads for i in idx} if not keep else set()
     kept = [i for i in range(len(ds.channels)) if i not in dropped]
 
     def fn(data: np.ndarray) -> np.ndarray:
         cols = [data[:, kept]]
-        for idx in triads.values():
+        for idx in triads:
             acc = data[:, idx].astype(np.float64)
-            g = _gravity(acc, ds.fs, cutoff)
+            g = estimate_gravity(acc, ds.fs, cutoff)
             g_hat = g / np.maximum(np.linalg.norm(g, axis=1, keepdims=True), 1e-8)
             dyn = acc - g
             vertical = (dyn * g_hat).sum(axis=1, keepdims=True)
@@ -68,20 +66,25 @@ def add_tilt(ds: HARDataset, modalities: Iterable[str] = ("acc",), cutoff: float
     """Add pitch and roll angles (radians) of each accelerometer from its low-passed gravity estimate.
 
     Channels are ``<placement>.tilt.pitch`` and ``<placement>.tilt.roll``. Useful for posture (sitting vs lying).
+
+    Raises:
+        ValueError: If an accelerometer has non-finite values (the gravity low-pass would spread them): fill them
+            first with :func:`~har_datasets.transforms.interpolate_missing`.
     """
-    triads = _triads(ds, modalities)
+    triads = [v.indices for v in complete_vectors(ds.channel_names, modalities)]
     if not triads:
         return ds
+    require_finite(ds, [i for idx in triads for i in idx], "add_tilt")
     new = [
-        ChannelSpec(placement=p, modality="tilt", axis=axis, unit="rad")
-        for (p, _), _ in triads.items()
+        ChannelSpec(placement=ds.channels[idx[0]].placement, modality="tilt", axis=axis, unit="rad")
+        for idx in triads
         for axis in ("pitch", "roll")
     ]
 
     def fn(data: np.ndarray) -> np.ndarray:
         cols = [data]
-        for idx in triads.values():
-            gx, gy, gz = _gravity(data[:, idx].astype(np.float64), ds.fs, cutoff).T
+        for idx in triads:
+            gx, gy, gz = estimate_gravity(data[:, idx].astype(np.float64), ds.fs, cutoff).T
             pitch = np.arctan2(-gx, np.sqrt(gy**2 + gz**2))
             roll = np.arctan2(gy, gz)
             cols += [pitch[:, None], roll[:, None]]

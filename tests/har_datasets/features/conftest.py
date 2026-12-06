@@ -13,6 +13,13 @@ def noise():
 
 
 @pytest.fixture
+def walk():
+    """A random walk plus noise, (40, 3, 128): broadband and non-stationary, like real sensor windows."""
+    rng = np.random.default_rng(0)
+    return rng.standard_normal((40, 3, 128)).cumsum(axis=2) * 0.1 + rng.standard_normal((40, 3, 128))
+
+
+@pytest.fixture
 def sines():
     """2 Hz sinusoids with random amplitude plus noise, (10, 6, 128) float32 at 50 Hz."""
     rng = np.random.default_rng(0)

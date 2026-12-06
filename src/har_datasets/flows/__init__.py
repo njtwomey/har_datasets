@@ -1,6 +1,7 @@
 """Declarative preprocessing: compose transforms into serialisable, cacheable flows.
 
-* :mod:`~har_datasets.flows.steps`: the steps (``Select``, ``Resample``, ``SeparateGravity``, ``Union``, ...)
+* :mod:`~har_datasets.flows.steps`: the steps (``Select``, ``Resample``, ``SeparateGravity``, ``Union``, ...), one
+  module per family, and the registry that lets steps of your own work in flows read from JSON (``register_step``)
 * :mod:`~har_datasets.flows.flow`: ``Flow`` (steps, then a ``Window`` or a multi-scale ``Ticker``), with prefix caching
 * :mod:`~har_datasets.flows.presets`: named standard flows (``get_flow("standard")``)
 * :mod:`~har_datasets.flows.pool`: ``Pool``: many datasets in one common space, windowed alike
@@ -42,6 +43,8 @@ from har_datasets.flows.steps import (
     Union,
     VerticalHorizontal,
     concat_channels,
+    register_step,
+    registered_steps,
 )
 from har_datasets.transforms.windowing import Scale
 
@@ -84,4 +87,6 @@ __all__ = [
     "Window",
     "concat_channels",
     "get_flow",
+    "register_step",
+    "registered_steps",
 ]

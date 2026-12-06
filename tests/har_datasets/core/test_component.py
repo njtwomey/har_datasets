@@ -62,3 +62,30 @@ def test_paths_and_errors():
         Component.of(RandomForestClassifier).build_as(Pipeline)
     with pytest.raises(TypeError, match="as data"):
         Component.of(RandomForestClassifier, class_weight=object())
+
+
+def test_non_finite_parameters_survive_json():
+    import numpy as np
+    from sklearn.impute import SimpleImputer
+    from sklearn.linear_model import LogisticRegression, Ridge
+
+    spec = Component.from_object(make_pipeline(SimpleImputer(), LogisticRegression()))
+    again = Component.model_validate_json(spec.model_dump_json())
+    assert again == spec
+    model = again.build_as(Pipeline)
+    imputer = model.steps[0][1]
+    assert isinstance(imputer.missing_values, float) and np.isnan(imputer.missing_values)
+    X, y = np.array([[1.0, np.nan], [2.0, 3.0], [np.nan, 4.0], [5.0, 6.0]]), [0, 1, 0, 1]
+    model.fit(X, y)  # failed with missing_values=None after a JSON round trip
+    inf = Component.of(Ridge, alpha=float("inf"))
+    assert '"alpha":"Infinity"' in inf.model_dump_json()
+    assert inf.model_dump_json() != Component.of(Ridge, alpha=None).model_dump_json()
+    assert Component.model_validate_json(inf.model_dump_json()).build_as(Ridge).alpha == float("inf")
+    nan = Component.of(SimpleImputer, missing_values=np.float64("nan"))
+    assert nan == Component.model_validate_json(nan.model_dump_json())  # NaN parameters compare equal
+
+
+def test_from_object_treats_nan_defaults_as_defaults():
+    from sklearn.impute import SimpleImputer
+
+    assert Component.from_object(SimpleImputer()).params == {}  # missing_values=nan is the default

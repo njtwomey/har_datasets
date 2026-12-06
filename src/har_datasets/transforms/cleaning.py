@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Iterable
 from dataclasses import replace
 
@@ -43,7 +44,12 @@ def _resplit(ds: HARDataset, masks: Iterable[np.ndarray], min_samples: int = 1) 
 
 
 def interpolate_missing(ds: HARDataset, max_gap: float = 1.0) -> HARDataset:
-    """Linearly interpolate non-finite runs up to ``max_gap`` seconds; split sessions at longer ones.
+    """Fill runs of non-finite values (NaN or inf) up to ``max_gap`` seconds; split sessions at longer ones.
+
+    Signals are interpolated linearly; binary channels (0/1 states, see
+    :data:`~har_datasets.core.vocabulary.ModalityKind`) take the nearest finite sample, so they stay 0 or 1. Longer
+    runs, and runs at the start or end of a session, are cut out: the session is split around them (the pieces get a
+    ``part`` meta suffix). A session with a channel that has no finite value at all cannot be filled and is dropped.
 
     Args:
         ds: Input dataset.
@@ -51,28 +57,55 @@ def interpolate_missing(ds: HARDataset, max_gap: float = 1.0) -> HARDataset:
 
     Returns:
         A dataset with only finite values.
+
+    Warns:
+        UserWarning: When a whole session is dropped (naming it and why), and when a subject has no session left.
     """
     limit = round(max_gap * ds.fs)
+    binary = {i for i, c in enumerate(ds.channels) if c.kind == "binary"}
     sessions: list[Session] = []
-    for s in ds.sessions:
+    dropped: list[str] = []
+    for i, s in enumerate(ds.sessions):
         bad = ~np.isfinite(s.data)
         if not bad.any():
             sessions.append(s)
             continue
+        where = f"session {i} of subject {s.subject} ({len(s) / ds.fs:.1f} s)"
+        empty = [ds.channels[c].name for c in np.flatnonzero(bad.all(axis=0))]
+        if empty:
+            dropped.append(
+                f"{where}: {', '.join(empty[:3])}{' and more' if len(empty) > 3 else ''} has no finite value"
+            )
+            continue
         data = s.data.astype(np.float64)
         t = np.arange(len(s))
         drop = np.zeros(len(s), dtype=bool)
-        for c in range(data.shape[1]):
+        for c in np.flatnonzero(bad.any(axis=0)).tolist():
             missing = bad[:, c]
-            if missing.all():
-                drop[:] = True
-                break
             for a, b in _runs(missing):
                 if b - a > limit or a == 0 or b == len(s):
                     drop[a:b] = True
-            data[:, c] = np.interp(t, t[~missing], data[~missing, c])
-        sessions += _keep(replace(s, data=data.astype(np.float32)), ~drop)
-    return replace(ds, sessions=tuple(sessions))
+            ok = np.flatnonzero(~missing)
+            if c in binary:  # the nearest finite sample (rounding its position among them)
+                data[:, c] = data[ok[np.round(np.interp(t, ok, np.arange(len(ok)))).astype(np.int64)], c]
+            else:
+                data[:, c] = np.interp(t, ok, data[ok, c])
+        pieces = _keep(replace(s, data=data.astype(np.float32)), ~drop)
+        if not pieces:
+            dropped.append(f"{where}: no sample is left once the gaps at its start and end are cut out")
+        sessions += pieces
+    out = replace(ds, sessions=tuple(sessions))
+    logger.debug("{}: interpolate_missing kept {} of {} sessions", ds.name, len(sessions), len(ds.sessions))
+    if dropped:
+        lost = sorted(set(ds.subjects) - set(out.subjects))
+        message = (
+            f"interpolate_missing dropped {len(dropped)} session(s) of {ds.name}: {'; '.join(dropped[:5])}"
+            f"{'; ...' if len(dropped) > 5 else ''}"
+        )
+        if lost:
+            message += f". Subject(s) {lost} have no session left"
+        warnings.warn(message, UserWarning, stacklevel=2)
+    return out
 
 
 def clip(

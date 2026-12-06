@@ -8,12 +8,12 @@ The built-in ones, then those a dataset registers (`register_modality`).
 
 | Modality | Canonical unit | Kind | Description | Datasets |
 | --- | --- | --- | --- | --- |
-| acc | m/s^2 | vector | accelerometer, including gravity | daphnet_fog, dsads, gotov, hang_time_har, har70plus, harth, hhar, hhar_watch, mex, mhealth, ntnu_har_children, opportunity, opportunity_gestures, pamap2, realdisp, sphere_challenge, uci_har, usc_had, vtt_coniot, wisdm19 |
+| acc | m/s^2 | vector | accelerometer, including gravity | daphnet_fog, dsads, gotov, hang_time_har, har70plus, harth, hhar, hhar_watch, mex, mhealth, ntnu_har_children, opportunity, pamap2, realdisp, sphere_challenge, uci_har, usc_had, vtt_coniot, wisdm19 |
 | acc_body | m/s^2 | vector | accelerometer with gravity removed | ku_har |
 | acc_grav | m/s^2 | vector | gravity estimated from an accelerometer | - |
 | tilt | rad | scalar | pitch and roll relative to gravity | - |
-| gyro | rad/s | vector | gyroscope (angular velocity) | dsads, hhar, hhar_watch, ku_har, mhealth, opportunity, opportunity_gestures, pamap2, realdisp, uci_har, usc_had, vtt_coniot, wisdm19 |
-| mag | uT | vector | magnetometer | dsads, mhealth, opportunity, opportunity_gestures, pamap2, realdisp, vtt_coniot |
+| gyro | rad/s | vector | gyroscope (angular velocity) | dsads, hhar, hhar_watch, ku_har, mhealth, opportunity, pamap2, realdisp, uci_har, usc_had, vtt_coniot, wisdm19 |
+| mag | uT | vector | magnetometer | dsads, mhealth, opportunity, pamap2, realdisp, vtt_coniot |
 | ecg | mV | scalar | electrocardiogram | mhealth |
 | hr | bpm | scalar | heart rate | pamap2 |
 | temp | degC | scalar | temperature | pamap2 |
@@ -102,7 +102,7 @@ Stairs, direction not annotated
 
 | Activity | Datasets |
 | --- | --- |
-| stairs | mhealth, vtt_coniot, wisdm19 |
+| stairs | mhealth, sphere_challenge (task `location`), vtt_coniot, wisdm19 |
 | stairs_short_flight | vtt_coniot |
 | stepping_up_down | gotov |
 
@@ -240,17 +240,17 @@ Household chores
 | ironing | pamap2 |
 | folding_laundry | pamap2, wisdm19 |
 | house_cleaning | pamap2 |
-| open_fridge | opportunity_gestures |
-| close_fridge | opportunity_gestures |
-| open_dishwasher | opportunity_gestures |
-| close_dishwasher | opportunity_gestures |
-| open_drawer_top | opportunity_gestures |
-| close_drawer_top | opportunity_gestures |
-| open_drawer_middle | opportunity_gestures |
-| close_drawer_middle | opportunity_gestures |
-| open_drawer_lower | opportunity_gestures |
-| close_drawer_lower | opportunity_gestures |
-| clean_table | opportunity_gestures |
+| open_fridge | opportunity (task `gestures`) |
+| close_fridge | opportunity (task `gestures`) |
+| open_dishwasher | opportunity (task `gestures`) |
+| close_dishwasher | opportunity (task `gestures`) |
+| open_drawer_top | opportunity (task `gestures`) |
+| close_drawer_top | opportunity (task `gestures`) |
+| open_drawer_middle | opportunity (task `gestures`) |
+| close_drawer_middle | opportunity (task `gestures`) |
+| open_drawer_lower | opportunity (task `gestures`) |
+| close_drawer_lower | opportunity (task `gestures`) |
+| clean_table | opportunity (task `gestures`) |
 | washing_dishes | gotov |
 | stacking_shelves | gotov |
 
@@ -264,7 +264,7 @@ Eating and drinking
 | eating_chips | wisdm19 |
 | eating_pasta | wisdm19 |
 | eating_sandwich | wisdm19 |
-| drinking | opportunity_gestures, wisdm19 |
+| drinking | opportunity (task `gestures`), wisdm19 |
 
 ### `personal_care`
 
@@ -311,10 +311,10 @@ Anything else
 | overhead_work_low | vtt_coniot |
 | crouching_floor_work | vtt_coniot |
 | kneeling_floor_work | vtt_coniot |
-| open_door_1 | opportunity_gestures |
-| open_door_2 | opportunity_gestures |
-| close_door_1 | opportunity_gestures |
-| close_door_2 | opportunity_gestures |
-| toggle_switch | opportunity_gestures |
+| open_door_1 | opportunity (task `gestures`) |
+| open_door_2 | opportunity (task `gestures`) |
+| close_door_1 | opportunity (task `gestures`) |
+| close_door_2 | opportunity (task `gestures`) |
+| toggle_switch | opportunity (task `gestures`) |
 | kneeling | sphere_challenge |
 | squatting | sphere_challenge |

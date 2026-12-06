@@ -12,6 +12,7 @@ import pandas as pd
 
 from har_datasets.core.info import DatasetInfo, RemoteFile, imu
 from har_datasets.datasets.base import DatasetBuilder, RawSession
+from har_datasets.datasets.catalogue._signal import fill_gaps, segments
 from har_datasets.datasets.registry import register
 
 # Sensor order in the log files, mapped to placements.
@@ -138,38 +139,6 @@ INFO = DatasetInfo(
 _FILE_RE = re.compile(r"subject(\d+)_(ideal|self|mutual(\d+))\.log$")
 
 
-def _finite_pieces(x: np.ndarray, max_run: int) -> Iterator[tuple[int, int, np.ndarray]]:
-    """Yield (start, stop, data) pieces of ``x`` without non-finite rows.
-
-    Non-finite runs of at most ``max_run`` rows inside a piece are linearly interpolated; longer runs
-    split the piece, and non-finite rows at the piece edges are trimmed.
-    """
-    bad = ~np.isfinite(x).all(axis=1)
-    if not bad.any():
-        yield 0, len(x), x
-        return
-    edges = np.flatnonzero(np.diff(np.r_[0, bad.astype(np.int8), 0]))
-    starts, stops = edges[::2], edges[1::2]
-    cuts = [(a, b) for a, b in zip(starts, stops, strict=True) if b - a > max_run]
-    lo = 0
-    for a, b in [*cuts, (len(x), len(x))]:
-        seg_bad = bad[lo:a]
-        good = np.flatnonzero(~seg_bad)
-        if len(good):
-            s, e = lo + good[0], lo + good[-1] + 1
-            piece = x[s:e].copy()
-            pb = bad[s:e]
-            if pb.any():
-                idx = np.arange(len(piece))
-                for c in range(piece.shape[1]):
-                    col = piece[:, c]
-                    ok = np.isfinite(col)
-                    if not ok.all():
-                        col[~ok] = np.interp(idx[~ok], idx[ok], col[ok])
-            yield s, e, piece
-        lo = b
-
-
 @register
 class REALDISP(DatasetBuilder):
     """Builder for REALDISP: one session per contiguous, labelled piece of each log file."""
@@ -208,12 +177,14 @@ class REALDISP(DatasetBuilder):
                     continue
                 # crop the long unlabelled set-up / tear-down stretches at the segment ends
                 a, b = lo + max(0, labelled[0] - margin), lo + min(hi - lo, labelled[-1] + 1 + margin)
-                for s, e, x in _finite_pieces(data[a:b], max_run):
-                    if e - s < min_len:
-                        continue
+                # runs of non-finite rows up to max_run are interpolated; longer runs split the piece
+                piece = data[a:b]
+                bad = ~np.isfinite(piece)
+                for s, e in segments(bad.any(axis=1), max_run=max_run, min_len=min_len):
                     yield RawSession(
                         subject=subject,
-                        data=x,
+                        data=fill_gaps(piece[s:e], bad[s:e]),
                         labels=labels[a + s : a + e],
                         meta={**meta, "segment": str(seg)},
+                        t=t[a + s : a + e],
                     )

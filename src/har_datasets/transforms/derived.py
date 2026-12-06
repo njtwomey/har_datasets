@@ -6,18 +6,10 @@ from collections.abc import Iterable
 
 import numpy as np
 
+from har_datasets.core.channels import complete_vectors
 from har_datasets.core.dataset import HARDataset
 from har_datasets.core.info import ChannelSpec
-
-
-def _triads(ds: HARDataset, modalities: Iterable[str]) -> dict[tuple[str, str], list[int]]:
-    """Group x/y/z channel indices by (placement, modality)."""
-    modalities = set(modalities)
-    groups: dict[tuple[str, str], dict[str, int]] = {}
-    for i, c in enumerate(ds.channels):
-        if c.modality in modalities and c.axis in {"x", "y", "z"}:
-            groups.setdefault((c.placement, c.modality), {})[c.axis] = i
-    return {k: [v[a] for a in "xyz"] for k, v in groups.items() if len(v) == 3}
+from har_datasets.transforms._select import require_finite
 
 
 def add_magnitude(ds: HARDataset, modalities: Iterable[str] = ("acc", "gyro"), order: float | str = 2) -> HARDataset:
@@ -32,14 +24,15 @@ def add_magnitude(ds: HARDataset, modalities: Iterable[str] = ("acc", "gyro"), o
     Returns:
         The dataset with one extra channel per sensor.
     """
-    triads = _triads(ds, modalities)
+    triads = complete_vectors(ds.channel_names, modalities)
     if not triads:
         return ds
-    cols = list(triads.values())
+    cols = [v.indices for v in triads]
     q = np.inf if order in {"inf", np.inf} else float(order)
     axis = "norm" if q == 2 else f"norm{'inf' if np.isinf(q) else f'{q:g}'}"
     new = [
-        ChannelSpec(placement=p, modality=m, axis=axis, unit=ds.channels[idx[0]].unit) for (p, m), idx in triads.items()
+        ChannelSpec(placement=v.placement, modality=v.modality, axis=axis, unit=ds.channels[v.indices[0]].unit)
+        for v in triads
     ]
 
     def fn(data: np.ndarray) -> np.ndarray:
@@ -50,11 +43,17 @@ def add_magnitude(ds: HARDataset, modalities: Iterable[str] = ("acc", "gyro"), o
 
 
 def add_jerk(ds: HARDataset, modalities: Iterable[str] = ("acc",)) -> HARDataset:
-    """Append first-difference (jerk) channels ``<placement>.<modality>.d<axis>`` scaled by ``fs``."""
+    """Append first-difference (jerk) channels ``<placement>.<modality>.d<axis>`` scaled by ``fs``.
+
+    Raises:
+        ValueError: If a differenced channel has non-finite values: fill them first with
+            :func:`~har_datasets.transforms.interpolate_missing`.
+    """
     modalities = set(modalities)
     idx = [i for i, c in enumerate(ds.channels) if c.modality in modalities]
     if not idx:
         return ds
+    require_finite(ds, idx, "add_jerk")
     new = [
         ds.channels[i].model_copy(update={"axis": f"d{ds.channels[i].axis}", "unit": f"{ds.channels[i].unit}/s"})
         for i in idx

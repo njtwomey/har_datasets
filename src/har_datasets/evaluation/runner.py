@@ -1,505 +1,253 @@
 """Run an estimator through an evaluation protocol and record everything (see :mod:`.report`).
 
-:func:`fit` fits a model on all of a set of windows instead, to predict new ones (:class:`Fitted`).
+:func:`fit_evaluate` learns from labelled windows only (windows kept unlabelled, label ``""``, are left out), reports
+the model's own ``predict`` as its labels (``predict_proba`` feeds the probabilistic metrics only), and passes the
+subjects (``groups``) and time order (``sequences``) to the model wherever it uses them, through pipelines and
+searches (see :mod:`har_datasets.models.routing`). What the model is fitted on comes from :mod:`.inputs`; fitting on
+all windows, to predict new ones, is :func:`~har_datasets.fit` (:mod:`.deploy`).
+
+Folds run in parallel, each in its own process, unless the model parallelises itself (see :func:`default_jobs`).
+Every process gets the fold's training and test rows and the model's inputs (shared through memory-mapped files,
+not copied), so the result is the same as running the folds one after another.
 """
 
 from __future__ import annotations
 
-import inspect
-import json
-import platform
-import sys
+import os
 import time
-from collections.abc import Callable, Mapping, Sequence
+import warnings
+from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
-from importlib.metadata import PackageNotFoundError, version
-from pathlib import Path
-from typing import Protocol, Self, cast
 
 import numpy as np
 import pandas as pd
-import sklearn
-from joblib import Parallel, delayed
-from numpy.typing import ArrayLike, NDArray
+from joblib import Parallel, cpu_count, delayed
+from numpy.typing import ArrayLike
 from pydantic import JsonValue
-from sklearn.base import TransformerMixin, clone
-from sklearn.model_selection import (
-    GroupKFold,
-    GroupShuffleSplit,
-    LeaveOneGroupOut,
-    LeavePGroupsOut,
-    StratifiedGroupKFold,
-)
-from sklearn.model_selection._search import BaseSearchCV
-from sklearn.pipeline import Pipeline
+from sklearn.base import BaseEstimator, clone
 
-from har_datasets.core.cache import Cache, derive
-from har_datasets.core.component import Component, to_json_value
-from har_datasets.core.dataset import ACTIVITY
-from har_datasets.core.persistence import read_manifest
-from har_datasets.core.types import FloatArray, Split
+from har_datasets.core.cache import Cache
+from har_datasets.core.types import Split
 from har_datasets.core.windows import Windows
-from har_datasets.evaluation.fold_features import FoldFeatures
-from har_datasets.evaluation.metrics import compute_report
-from har_datasets.evaluation.report import EvaluationReport, FoldReport, Provenance, Report
+from har_datasets.evaluation.fold_features import FoldFeatures, FoldInput
+from har_datasets.evaluation.inputs import FeatureSpec, assemble, check_model, feature_params, resolve, select_rows
+from har_datasets.evaluation.model_cache import count_loads, fit_key, fit_or_load, model_store, spec_json
+from har_datasets.evaluation.provenance import provenance
+from har_datasets.evaluation.report import FoldReport
+from har_datasets.evaluation.result import (
+    Classifier,
+    Evaluation,
+    WindowTable,
+    fold_report,
+    from_folds,
+    predict,
+    search_outcome,
+)
 from har_datasets.evaluation.splits import Folds
-from har_datasets.evaluation.timeline import frame_segments
-from har_datasets.features.compute import ScaleSpecs, compute_features, is_stateless
-from har_datasets.features.spec import PRESETS, FeatureSet
 from har_datasets.logging import logger
+from har_datasets.models.routing import routed_fit, takes_sequences
+from har_datasets.models.tuning import ParamGrid
 
-PROBA_PREFIX = "proba__"
-
-
-class Classifier(Protocol):
-    """The scikit-learn classifier interface used by the runner."""
-
-    def fit(self, X: ArrayLike, y: ArrayLike) -> Self:
-        """Fit the classifier."""
-        ...
-
-    def predict(self, X: ArrayLike) -> NDArray[np.str_]:
-        """Predict labels."""
-        ...
+#: evaluations of fewer windows run their folds one after another unless ``n_jobs`` says otherwise: starting worker
+#: processes would take longer than the folds
+PARALLEL_MIN_WINDOWS = 2_000
+#: the model's input bytes a fold process holds at its peak, in multiples of the input (see :func:`default_jobs`)
+_COPIES = 4
+#: top-level packages whose models run in parallel themselves (threads, or a GPU the processes would share)
+_SELF_PARALLEL = ("torch", "lightning", "pytorch_lightning", "skorch")
 
 
-def _accepts(method: Callable[..., object] | None, name: str) -> bool:
-    """Whether ``method`` takes a parameter called ``name``."""
-    if method is None:
-        return False
+def _torch_model(obj: object) -> bool:
+    module = type(obj).__module__
+    return module.split(".")[0] in _SELF_PARALLEL or module.startswith("har_datasets.models.deep")
+
+
+def parallel_inside(estimator: object) -> list[str]:
+    """What in ``estimator`` runs in parallel itself: every ``n_jobs`` other than None or 1, and torch models.
+
+    Example:
+        >>> from sklearn.ensemble import RandomForestClassifier
+        >>> parallel_inside(RandomForestClassifier(n_jobs=-1)), parallel_inside(RandomForestClassifier())
+        (['n_jobs=-1'], [])
+    """
+    found = [type(estimator).__name__] if _torch_model(estimator) else []
+    params = estimator.get_params(deep=True) if isinstance(estimator, BaseEstimator) else {}
+    for name, value in params.items():
+        if (name == "n_jobs" or name.endswith("__n_jobs")) and value not in (None, 1):
+            found.append(f"{name}={value}")
+        elif isinstance(value, BaseEstimator) and _torch_model(value):
+            found.append(name)
+    return found
+
+
+def _physical_memory() -> int | None:
     try:
-        return name in inspect.signature(method).parameters
-    except (TypeError, ValueError):  # pragma: no cover - builtins without signatures
-        return False
-
-
-def _sequence_model(est: Classifier) -> bool:
-    """Whether ``est`` (or the estimator a search tunes) takes ``sequences=``: the windows' order in time."""
-    inner = est.estimator if isinstance(est, BaseSearchCV) else est
-    return _accepts(getattr(inner, "fit", None), "sequences")
-
-
-def _predict(
-    est: Classifier, X: ArrayLike, classes: list[str], sequences: FloatArray | None = None
-) -> tuple[NDArray[np.str_], FloatArray | None]:
-    """Predict labels and, if supported, probabilities aligned to ``classes`` (missing classes get 0).
-
-    Labels are the arg-max of the probabilities, except for sequence models (given ``sequences``), whose
-    ``predict`` decodes whole sequences (e.g. the most likely sequence of activities) and is used as it is.
-    """
-    target = est.best_estimator_ if isinstance(est, BaseSearchCV) and hasattr(est, "best_estimator_") else est
-    kwargs: dict[str, FloatArray] = {}
-    if sequences is not None and _accepts(getattr(target, "predict", None), "sequences"):
-        kwargs["sequences"] = sequences
-    predict_proba = getattr(target, "predict_proba", None)
-    if predict_proba is None:
-        return np.asarray(target.predict(X, **kwargs)).astype(str), None
-    raw = np.asarray(predict_proba(X, **kwargs), dtype=np.float64)
-    est_classes = [str(c) for c in getattr(target, "classes_", [])]
-    proba = np.zeros((raw.shape[0], len(classes)))
-    for j, c in enumerate(est_classes):
-        proba[:, classes.index(c)] = raw[:, j]
-    if kwargs:
-        return np.asarray(target.predict(X, **kwargs)).astype(str), proba
-    return np.asarray(est_classes)[raw.argmax(axis=1)], proba
-
-
-@dataclass(repr=False)
-class Evaluation:
-    """The outcome of :func:`fit_evaluate`: a complete typed report plus every out-of-fold prediction.
-
-    Attributes:
-        report: All metrics per fold, pooled and across folds (:class:`~.report.EvaluationReport`).
-        predictions: One row per test window: ``fold, index, subject, session, start, y_true, y_pred`` and a
-            ``proba__<class>`` column per class when the estimator has ``predict_proba``.
-    """
-
-    report: EvaluationReport
-    predictions: pd.DataFrame
-
-    def __repr__(self) -> str:
-        r = self.report
-        f1, acc = r.across_folds.get("f1_macro"), r.across_folds.get("accuracy")
-        scores = (
-            f", f1_macro={f1.mean:.3f}±{f1.std or 0:.3f}, accuracy={acc.mean:.3f}±{acc.std or 0:.3f}"
-            if f1 is not None and acc is not None and f1.mean is not None and acc.mean is not None
-            else ""
-        )
-        return f"Evaluation({r.strategy!r}, folds={len(r.folds)}, classes={len(r.classes)}{scores})"
-
-    @property
-    def classes(self) -> tuple[str, ...]:
-        """Class order of the probability columns."""
-        return tuple(self.report.classes)
-
-    @property
-    def probabilities(self) -> FloatArray | None:
-        """Out-of-fold probabilities aligned with :attr:`predictions` rows (None without ``predict_proba``)."""
-        cols = [f"{PROBA_PREFIX}{c}" for c in self.classes]
-        if not all(c in self.predictions for c in cols):
-            return None
-        out: FloatArray = self.predictions[cols].to_numpy(dtype=np.float64)
-        return out
-
-    @property
-    def folds(self) -> pd.DataFrame:
-        """One row per fold: subjects, sizes, timings, tuned parameters and every overall metric."""
-        rows = [
-            {
-                "fold": f.fold, "test_subjects": ",".join(f.test_subjects), "n_train": f.n_train, "n_test": f.n_test,
-                "fit_seconds": f.fit_seconds, "predict_seconds": f.predict_seconds,
-                "best_params": f.best_params, "best_inner_score": f.best_inner_score, **f.report.flat(),
-            }
-            for f in self.report.folds
-        ]  # fmt: skip
-        return pd.DataFrame(rows)
-
-    def pooled(self) -> dict[str, float | None]:
-        """Overall (and segment) metrics on all out-of-fold predictions together."""
-        return self.report.pooled.flat()
-
-    def summary(self) -> pd.DataFrame:
-        """Every overall metric: mean / std / min / max / median over folds, and the pooled value."""
-        df = pd.DataFrame({k: s.model_dump() for k, s in self.report.across_folds.items()}).T
-        df["pooled"] = pd.Series(self.pooled())
-        return df.astype(float).rename_axis("metric")  # None -> NaN, so the frame is numeric (rounds, plots)
-
-    def confusion_matrix(self, normalize: str | None = "true") -> pd.DataFrame:
-        """Pooled contingency table (``normalize``: ``"true"``, ``"pred"`` or None for counts)."""
-        return self.report.pooled.confusion.frame(normalize)
-
-    def per_class(self) -> pd.DataFrame:
-        """Pooled per-class metrics."""
-        return self.report.pooled.per_class_frame()
-
-    @property
-    def fold_subjects(self) -> Folds:
-        """The folds this evaluation used, to evaluate something else on exactly the same ones."""
-        return Folds.from_report(self.report)
-
-    def model(self, fold: int, cache: Cache) -> Classifier:
-        """The fitted model of fold ``fold``, reloaded from ``cache`` (evaluate with ``cache=Cache(models=True)``).
-
-        Raises:
-            KeyError: If that fold's model was not stored.
-        """
-        key = next((f.model_key for f in self.report.folds if f.fold == fold), None)
-        model = cache.get_model(key) if key is not None else None
-        if model is None:
-            raise KeyError(f"No stored model for fold {fold}; evaluate with cache=Cache(models=True)")
-        return cast("Classifier", model)
-
-    def save(self, directory: str | Path) -> Path:
-        """Write ``results.json`` (the report) and ``predictions.parquet`` into ``directory``."""
-        directory = Path(directory)
-        self.report.save(directory / "results.json")
-        self.predictions.to_parquet(directory / "predictions.parquet")
-        return directory
-
-    @classmethod
-    def load(cls, directory: str | Path) -> Evaluation:
-        """Read an evaluation written by :meth:`save`."""
-        directory = Path(directory)
-        return cls(
-            report=EvaluationReport.load(directory / "results.json"),
-            predictions=pd.read_parquet(directory / "predictions.parquet"),
-        )
-
-
-_GROUP_CV = (GroupKFold, GroupShuffleSplit, LeaveOneGroupOut, LeavePGroupsOut, StratifiedGroupKFold)
-
-
-def _accepts_groups(estimator: Classifier) -> bool:
-    """Whether ``estimator.fit`` takes ``groups`` (inner validation / hyper-parameter search by subject)."""
-    if isinstance(estimator, BaseSearchCV):
-        if not isinstance(estimator.cv, _GROUP_CV):
-            logger.warning(
-                "{} uses cv={!r}, which ignores subjects: inner folds will mix subjects. "
-                "Use har_datasets.models.subject_search or a group-aware splitter.",
-                type(estimator).__name__, estimator.cv,
-            )  # fmt: skip
-        return True
-    return "groups" in inspect.signature(estimator.fit).parameters
-
-
-def _search_outcome(est: Classifier) -> tuple[dict[str, JsonValue] | None, float | None]:
-    if isinstance(est, BaseSearchCV) and hasattr(est, "best_params_"):
-        params: dict[str, JsonValue] = {str(k): to_json_value(v) for k, v in est.best_params_.items()}
-        return params, float(est.best_score_)
-    return None, None
-
-
-def _prediction_frame(
-    windows: Windows, idx: np.ndarray, pred: NDArray[np.str_], proba: FloatArray | None, classes: list[str], fold: int
-) -> pd.DataFrame:
-    df = pd.DataFrame({
-        "fold": fold, "index": idx, "subject": windows.subjects[idx], "session": windows.sessions[idx],
-        "start": windows.start[idx], "y_true": windows.y[idx], "y_pred": pred,
-    })  # fmt: skip
-    if proba is not None:
-        df = pd.concat([df, pd.DataFrame(proba, columns=[f"{PROBA_PREFIX}{c}" for c in classes])], axis=1)
-    return df
-
-
-def _model_key(data_key: str | None, estimator: Classifier, train_subjects: list[str]) -> str | None:
-    """Cache key of ``estimator`` fitted on these subjects of the data ``data_key`` (None: not cacheable)."""
-    if data_key is None:
+        return int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_PHYS_PAGES"))
+    except (AttributeError, ValueError, OSError):  # pragma: no cover - platforms without sysconf
         return None
-    try:
-        spec = Component.from_object(estimator).model_dump_json()
-    except TypeError:
-        logger.debug("{} is not describable as data: its fitted folds are not cached", type(estimator).__name__)
-        return None
-    payload = json.dumps({"model": spec, "train_subjects": train_subjects, "sklearn": sklearn.__version__})
-    return derive(data_key, f"fit|{payload}")
 
 
-def _fit_or_load(
-    estimator: Classifier,
-    windows: Windows,
-    X: np.ndarray,
-    train: np.ndarray,
-    fold: int,
-    cache: Cache | None,
-    data_key: str | None,
-) -> tuple[Classifier, float, str | None]:
-    """The fitted estimator (from the model cache when an identical fit is stored), the fit time and its key."""
-    train_subjects = sorted(np.unique(windows.subjects[train]).tolist())
-    key = _model_key(data_key, estimator, train_subjects) if cache is not None and cache.models else None
-    if key is not None and cache is not None and (stored := cache.get_model(key)) is not None:
-        meta = read_manifest(cache.model_path(key)).get("meta")
-        seconds = meta.get("fit_seconds") if isinstance(meta, dict) else None
-        logger.info("fold {}: fitted model loaded from the cache", fold)
-        return cast("Classifier", stored), float(seconds) if isinstance(seconds, int | float) else 0.0, key
-    est = clone(estimator)
-    t0 = time.perf_counter()
-    _fit(est, X[train], windows, train)
-    seconds = time.perf_counter() - t0
-    if key is not None and cache is not None:
-        cache.put_model(
-            key, est, meta={"dataset": windows.dataset, "data_key": data_key, "fold": fold,
-                            "train_subjects": list(train_subjects), "fit_seconds": seconds},
-        )  # fmt: skip
-    return est, seconds, key
+def default_jobs(estimator: object, n_folds: int, n_windows: int, nbytes: int) -> int:
+    """How many folds :func:`fit_evaluate` runs at once when ``n_jobs`` is not given.
 
+    One process per fold, up to the number of CPUs, except:
 
-def _fit(est: Classifier, X: np.ndarray, windows: Windows, rows: np.ndarray | slice) -> None:
-    """Fit on ``windows[rows]``: with ``groups=`` (subjects) and ``sequences=`` (order in time) if ``est`` takes them.
+    * one at a time when the model parallelises itself (:func:`parallel_inside`: a forest with ``n_jobs=-1``, a
+      torch model): processes on top of its own threads (or a shared GPU) would compete instead of adding speed;
+    * one at a time for small evaluations (fewer than :data:`PARALLEL_MIN_WINDOWS` windows, or one fold);
+    * at most as many processes as half the memory holds, counting four times the model's input per process: its
+      training rows, a scaled or transformed copy, and the float64 copy most models make of float32 features (on
+      realdisp, 30k windows of 4,401 features, seven processes ran slower than three, out of memory).
 
-    With subjects, inner validation and tuning are held out by subject, from the training subjects only.
+    Threaded maths libraries (BLAS, OpenMP) inside each process are limited to their share of the CPUs.
+
+    Args:
+        estimator: The model as fitted per fold.
+        n_folds: Number of folds.
+        n_windows: Number of windows.
+        nbytes: Size of the model's input (features or windows) for all windows.
     """
-    kwargs: dict[str, np.ndarray] = {}
-    if _accepts_groups(est):
-        kwargs["groups"] = windows.subjects[rows]
-    if _sequence_model(est):
-        kwargs["sequences"] = windows.sequences[rows]
-    est.fit(X, windows.y[rows], **kwargs)
+    if n_folds < 2 or n_windows < PARALLEL_MIN_WINDOWS:
+        return 1
+    inside = parallel_inside(estimator)
+    if inside:
+        logger.info("Folds run one at a time: the model is parallel itself ({})", ", ".join(inside[:3]))
+        return 1
+    jobs = min(n_folds, int(cpu_count()))
+    memory = _physical_memory()
+    if memory is not None:
+        jobs = min(jobs, max(1, memory // 2 // max(1, _COPIES * nbytes)))
+    return jobs
 
 
-def _with_segments(report: Report, frame: pd.DataFrame) -> Report:
-    """``report`` plus the segment metrics of the predictions in ``frame``."""
-    segments = frame_segments(frame)
-    return report if segments is None else report.model_copy(update={"segments": segments})
+@dataclass(frozen=True)
+class _Outcome:
+    report: FoldReport
+    frame: pd.DataFrame
+    #: the model was loaded from the cache (None: not cacheable)
+    loaded: bool | None
 
 
 def _run_fold(
     estimator: Classifier,
-    windows: Windows,
-    X: np.ndarray,
+    inputs: np.ndarray | FoldInput,
+    table: WindowTable,
     fold: int,
     split: Split,
     classes: list[str],
-    cache: Cache | None = None,
-    data_key: str | None = None,
-) -> tuple[FoldReport, pd.DataFrame]:
-    train, test = split
-    est, fit_seconds, key = _fit_or_load(estimator, windows, X, train, fold, cache, data_key)
+    store: Cache | None,
+    data_key: str | None,
+    spec: str | None,
+    dataset: str,
+) -> _Outcome:
+    """Fit (or load) one fold's model, predict its test windows and measure everything; runs in a worker process."""
+    train, test = (np.asarray(part, dtype=np.intp) for part in split)
+    X = inputs.matrix() if isinstance(inputs, FoldInput) else inputs  # learned features: computed here, not kept
+    train_subjects = sorted(np.unique(table.subjects[train]).tolist())
+    key = fit_key(data_key, spec, train_subjects, train) if store is not None else None
+    sequences = table.sequences
+
+    def fit() -> Classifier:
+        model: Classifier = clone(estimator)
+        return routed_fit(
+            model, X[train], table.y[train], groups=table.subjects[train],
+            sequences=None if sequences is None else sequences[train],
+        )  # fmt: skip
+
+    meta: dict[str, JsonValue] = {
+        "dataset": dataset, "data_key": data_key, "fold": fold, "train_subjects": list(train_subjects)
+    }  # fmt: skip
+    est, fit_seconds, loaded = fit_or_load(store, key, fit, what=f"fold {fold}: fitted model", meta=meta)
     t1 = time.perf_counter()
-    pred, proba = _predict(est, X[test], classes, windows.sequences[test] if _sequence_model(est) else None)
-    t2 = time.perf_counter()
-    frame = _prediction_frame(windows, test, pred, proba, classes, fold)
-    report = _with_segments(compute_report(windows.y[test], pred, proba, classes), frame)
-    best_params, best_score = _search_outcome(est)
-    test_subjects = sorted(np.unique(windows.subjects[test]).tolist())
-    o = report.overall
+    pred, proba = predict(est, X[test], classes, None if sequences is None else sequences[test])
+    predict_seconds = time.perf_counter() - t1
+    frame = table.frame(test, pred, proba, classes, fold)
+    best_params, best_score = search_outcome(est)
+    report = FoldReport(
+        fold=fold, train_subjects=train_subjects, test_subjects=sorted(np.unique(table.subjects[test]).tolist()),
+        n_train=len(train), n_test=len(test), fit_seconds=fit_seconds, predict_seconds=predict_seconds,
+        best_params=best_params, best_inner_score=best_score, model_key=key,
+        report=fold_report(frame, classes, proba),
+    )  # fmt: skip
+    return _Outcome(report=report, frame=frame, loaded=None if key is None else loaded)
+
+
+def _log_fold(fold: FoldReport) -> None:
+    o = fold.report.overall
     logger.info(
         "fold {} (test={}): n_train={} n_test={} acc={:.3f} f1_macro={:.3f} fit={:.1f}s{}",
-        fold, ",".join(test_subjects), len(train), len(test), o.accuracy, o.f1.macro or float("nan"), fit_seconds,
-        f" best={best_params}" if best_params else "",
-    )  # fmt: skip
-    fold_report = FoldReport(
-        fold=fold, train_subjects=sorted(np.unique(windows.subjects[train]).tolist()), test_subjects=test_subjects,
-        n_train=len(train), n_test=len(test), fit_seconds=fit_seconds, predict_seconds=t2 - t1,
-        best_params=best_params, best_inner_score=best_score, model_key=key, report=report,
-    )  # fmt: skip
-    return fold_report, frame
-
-
-#: packages whose versions are recorded in every report (when installed)
-_VERSIONED = ("har-datasets", "numpy", "scipy", "pandas", "scikit-learn", "torch", "lightning")
-
-
-def _versions() -> dict[str, str]:
-    out = {"python": platform.python_version()}
-    for name in _VERSIONED:
-        if name in {"torch", "lightning"} and name not in sys.modules:
-            continue  # only when the evaluation could have used them
-        try:
-            out[name] = version(name)
-        except PackageNotFoundError:
-            continue
-    return out
-
-
-def _describe(obj: object) -> JsonValue:
-    """A JSON description of a model or feature extractor: its component spec, else its class and repr."""
-    try:
-        return cast("JsonValue", Component.from_object(obj).model_dump(mode="json"))
-    except TypeError:
-        return {"class": f"{type(obj).__module__}.{type(obj).__qualname__}", "repr": repr(obj)[:2000]}
-
-
-def _describe_features(features: FeatureSpec | FoldFeatures | None) -> JsonValue:  # noqa: PLR0911
-    if features is None:
-        return None
-    if isinstance(features, str):
-        return {"preset": features, "spec": PRESETS[features].model_dump(mode="json")}
-    if isinstance(features, FeatureSet | Component):
-        return cast("JsonValue", features.model_dump(mode="json"))
-    if isinstance(features, np.ndarray):
-        return {"precomputed": list(features.shape)}
-    if isinstance(features, FoldFeatures):
-        some = next(iter(features.extractors.values()))
-        learned = {k: _describe(v) for k, v in some.items()} if isinstance(some, Mapping) else _describe(some)
-        return {"learned": learned, "folds": features.folds.strategy, "key": features.key, "n": len(features.names)}
-    if isinstance(features, Mapping):
-        return {str(k): _describe_features(v) for k, v in features.items()}
-    return _describe(features)
-
-
-def _provenance(
-    windows: Windows, features: FeatureSpec | FoldFeatures | None, estimator: Classifier, data_key: str | None
-) -> Provenance:
-    return Provenance(
-        dataset=windows.dataset, n_windows=len(windows), windows=windows.fingerprint,
-        recipe=cast("JsonValue", json.loads(windows.recipe)) if windows.recipe else None, task=windows.target,
-        features=_describe_features(features), model=_describe(estimator), data_key=data_key, versions=_versions(),
-        created=datetime.now(UTC).isoformat(timespec="seconds"),
+        fold.fold, ",".join(fold.test_subjects), fold.n_train, fold.n_test, o.accuracy, o.f1.macro or float("nan"),
+        fold.fit_seconds, f" best={fold.best_params}" if fold.best_params else "",
     )  # fmt: skip
 
 
-def _finish(
-    strategy: str,
-    classes: list[str],
-    results: Sequence[tuple[FoldReport, pd.DataFrame]],
-    provenance: Provenance | None = None,
-) -> Evaluation:
-    predictions = pd.concat([r[1] for r in results], ignore_index=True)
-    cols = [f"{PROBA_PREFIX}{c}" for c in classes]
-    proba = predictions[cols].to_numpy(dtype=np.float64) if all(c in predictions for c in cols) else None
-    pooled = _with_segments(compute_report(predictions["y_true"], predictions["y_pred"], proba, classes), predictions)
-    report = EvaluationReport.from_folds(strategy, classes, [r[0] for r in results], pooled, provenance)
-    acc, f1 = report.across_folds["accuracy"], report.across_folds["f1_macro"]
-    logger.info(
-        "Done: f1_macro={:.3f}±{:.3f} acc={:.3f}±{:.3f} (pooled f1_macro={:.3f})",
-        f1.mean or 0.0, f1.std or 0.0, acc.mean or 0.0, acc.std or 0.0, pooled.overall.f1.macro or 0.0,
-    )  # fmt: skip
-    return Evaluation(report=report, predictions=predictions)
+def _labelled(
+    windows: Windows, features: FeatureSpec | FoldFeatures | None, strategy: str | Folds | list[Split] | None
+) -> tuple[Windows, FeatureSpec | FoldFeatures | None, str | Folds | list[Split] | None, np.ndarray | None]:
+    """The labelled windows, with a precomputed matrix and explicit splits to match, and the rows kept (None: all)."""
+    keep = windows.y != ""
+    if keep.all():
+        return windows, features, strategy, None
+    rows = np.flatnonzero(keep)
+    logger.info("Leaving out {} unlabelled windows of {}", len(windows) - len(rows), len(windows))
+    features = select_rows(features, len(windows), rows)
+    if strategy is not None and not isinstance(strategy, str | Folds):
+        position = np.full(len(windows), -1, dtype=np.intp)
+        position[rows] = np.arange(len(rows))
+
+        def remap(part: ArrayLike) -> np.ndarray:
+            p = position[np.asarray(part, dtype=np.intp)]
+            return p[p >= 0]
+
+        strategy = [(remap(train), remap(test)) for train, test in strategy]
+    return windows.labelled(), features, strategy, rows
 
 
-type ParamGrid = Mapping[str, Sequence[object]] | Sequence[Mapping[str, Sequence[object]]]
-#: what ``features=`` accepts: a preset name, a FeatureSet, a Component, a transformer, a precomputed matrix, or
-#: (for multi-scale windows) a mapping from time scale to a preset name / FeatureSet / Component
-type FeatureSpec = (
-    str | FeatureSet | Component | TransformerMixin | np.ndarray | Mapping[str, str | FeatureSet | Component]
-)
-
-
-def _as_transformer(features: str | FeatureSet | Component | TransformerMixin, windows: Windows) -> TransformerMixin:
-    if windows.views:
-        logger.warning(
-            "Per-fold features see only the {} scale of multi-scale windows (X); use stateless features "
-            "(computed per scale) or windows.view(...) for the others",
-            windows.scale,
+def _warn_cache(cache: Cache | None, windows: Windows, data_key: str | None) -> None:
+    if cache is None:
+        return
+    if windows.fingerprint is None:
+        warnings.warn(
+            "cache= is not used: these windows have no fingerprint, so neither their features nor fitted models can "
+            "be cached. Windows made by a Flow have one: hd.Flow(window=hd.flows.Window(size=..., step=...))(ds).",
+            UserWarning,
+            stacklevel=3,
         )
-    names = list(windows.channel_names)
-    if isinstance(features, str):
-        features = PRESETS[features]
-    if isinstance(features, FeatureSet):
-        return features.build(windows.fs, names)
-    if isinstance(features, Component):
-        return features.build_as(TransformerMixin, fs=windows.fs, channel_names=names)
-    return features
+    elif cache.models and data_key is None:
+        warnings.warn(
+            "Cache(models=True) stores no models here: the model's input has no provenance (a precomputed feature "
+            "matrix, or a feature extractor that is not describable as a Component)",
+            UserWarning,
+            stacklevel=3,
+        )
 
 
-def _precompute(windows: Windows, features: FeatureSpec | None, cache: Cache | None) -> np.ndarray | None:
-    """The feature matrix for all windows if ``features`` is stateless per window (or precomputed), else None."""
-    if features is None:
-        return None
-    if isinstance(features, np.ndarray):
-        if len(features) != len(windows):
-            raise ValueError(f"features has {len(features)} rows but there are {len(windows)} windows")
-        return features
-    spec: ScaleSpecs | None
-    if isinstance(features, str | FeatureSet | Component | Mapping):
-        spec = features
-    elif is_stateless(features):
-        try:
-            spec = Component.from_object(features)
-        except TypeError:  # not describable as data: compute without caching
-            return np.asarray(clone(features).fit_transform(windows.X), dtype=np.float64)
-    else:
-        return None
-    try:
-        F, _ = compute_features(windows, spec, cache)
-    except ValueError:  # e.g. a Component building a fitted / stateful transformer
-        return None
-    return F
+def _warn_untested(windows: Windows, folds: Folds) -> None:
+    """Warn if folds that cross-validate (more than one) leave some subjects of ``windows`` untested."""
+    untested = folds.untested(windows)
+    if len(folds.test) > 1 and untested:
+        warnings.warn(
+            f"{len(untested)} subject(s) of these windows are in no fold's test set ({untested[:10]}): they are "
+            "only ever trained on, and the pooled metrics leave them out",
+            UserWarning,
+            stacklevel=4,
+        )
 
 
-def _data_key(windows: Windows, features: FeatureSpec | None, F: np.ndarray | None) -> str | None:
-    """Provenance of what the model is fitted on: the windows, or their features (None if unknown)."""
-    fp = windows.fingerprint
-    if fp is None or isinstance(features, np.ndarray):
-        return None
-    if F is None or features is None:  # the model (or a per-fold pipeline, part of its spec) sees windows.X
-        return fp
-    if isinstance(features, str | FeatureSet | Component):
-        return derive(fp, PRESETS[features] if isinstance(features, str) else features)
-    if isinstance(features, Mapping):
-        specs = {k: (PRESETS[v] if isinstance(v, str) else v).model_dump_json() for k, v in sorted(features.items())}
-        return derive(fp, json.dumps(specs))
-    try:
-        return derive(fp, Component.from_object(features))
-    except TypeError:
-        return None
-
-
-def _assemble(
-    model: Classifier,
-    transformer: TransformerMixin | None,
-    grid_search: ParamGrid | None,
-    inner_splits: int,
-    n_iter: int | None,
-    scoring: str,
-) -> Classifier:
-    """``model``, preceded by ``transformer`` if it must be fitted per fold, wrapped in a subject-wise search."""
-    estimator: Classifier = model
-    if transformer is not None:
-        estimator = Pipeline([("features", transformer), ("model", model)])
-
-        def prefix(grid: Mapping[str, Sequence[object]]) -> dict[str, Sequence[object]]:
-            return {k if k.startswith(("features__", "model__")) else f"model__{k}": v for k, v in grid.items()}
-
-        if grid_search is not None:
-            grid_search = prefix(grid_search) if isinstance(grid_search, Mapping) else [prefix(g) for g in grid_search]
-    if grid_search is None:
-        return estimator
-    from har_datasets.models.tuning import subject_search
-
-    search = subject_search(estimator, grid_search, n_splits=inner_splits, n_iter=n_iter, scoring=scoring)
-    return cast("Classifier", search)
+def _splits(
+    windows: Windows, strategy: str | Folds | Sequence[Split], learned: FoldFeatures | None
+) -> tuple[list[tuple[int, Split]], str]:
+    """The numbered folds of ``strategy``, and its name."""
+    if isinstance(strategy, str | Folds):
+        folds = Folds.make(windows, strategy) if isinstance(strategy, str) else strategy
+        if learned is not None:
+            learned.check(windows, folds)
+        splits = folds.indexed_splits(windows)
+        _warn_untested(windows, folds)
+        return splits, folds.strategy
+    if learned is not None:
+        raise ValueError("Learned features need Folds (their own, by default), not explicit splits")
+    return list(enumerate(strategy)), "custom"
 
 
 def fit_evaluate(
@@ -528,7 +276,15 @@ def fit_evaluate(
         )
 
     Validation is nested: a :data:`~har_datasets.core.types.Split` is only ``(train, test)``. Tuning and any
-    internal validation (early stopping) use the training subjects only, split by subject.
+    internal validation (early stopping) use the training subjects only, split by subject: the subjects reach every
+    estimator that uses them as ``groups``, inside pipelines and searches too (see
+    :mod:`~har_datasets.models.routing`). A cross-validating estimator whose folds ignore subjects (e.g.
+    ``GridSearchCV(cv=3)``) gets a warning.
+
+    Unlabelled windows (label ``""``, kept with ``keep_unlabelled``) are left out: the model never learns or is
+    scored on them. The reported labels are the model's own ``predict``; ``predict_proba``, when the model has it,
+    feeds the probabilistic metrics only. A fold whose probabilities are not finite (NaN, from a diverged model)
+    keeps its label metrics; its probabilistic ones, and the pooled ones, are left out with a warning.
 
     Args:
         windows: The data.
@@ -536,250 +292,77 @@ def fit_evaluate(
             it receives the raw ``(n, channels, time)`` windows.
         features: Inputs for ``model``: a feature preset name (``"hand_crafted"``), a
             :class:`~har_datasets.features.FeatureSet`, a :class:`~har_datasets.core.component.Component`, a
-            transformer instance, or a precomputed ``(n_windows, n_features)`` matrix. Stateless extractors (all
-            of :mod:`har_datasets.features`) are computed once for all windows and reused by every fold and grid
-            candidate; anything else is fitted inside each training fold. Learned features fitted once per fold
-            by :func:`~har_datasets.evaluation.fit_features` are used as they are, fold by fold, and only on the
-            folds they were fitted for.
+            transformer instance, or a precomputed ``(n_windows, n_features)`` matrix (one row per window given,
+            labelled or not). Stateless extractors (all of :mod:`har_datasets.features`) are computed once for all
+            windows and reused by every fold and grid candidate, and so is the stateless start of a features pipeline
+            (``make_pipeline(extractor, StandardScaler())``: the extractor once, the scaler per fold); anything else,
+            and anything ``grid_search`` tunes, is fitted inside each training fold (see :mod:`.inputs`). Learned
+            features fitted once per fold by :func:`~har_datasets.evaluation.fit_features` are used as they are, fold
+            by fold, and only on the folds they were fitted for.
         strategy: Evaluation strategy (default: the folds of learned ``features``, else ``"loso"``), as a name
             (``"loso"``, ``"kfold-5"``, ``"predefined"``, ``"holdout"``, see
             :meth:`~har_datasets.evaluation.splits.Folds.make`), a :class:`~har_datasets.evaluation.splits.Folds`
             (fixed folds, e.g. shared by several experiments or taken from an earlier evaluation's
-            ``fold_subjects``), or explicit ``(train_idx, test_idx)`` splits.
+            ``fold_subjects``), or explicit ``(train_idx, test_idx)`` splits (indices into ``windows``). Folds that
+            leave some subjects untested (other than a single holdout fold) get a warning.
         grid_search: Parameter grid for ``model`` (its own parameter names, e.g. ``{"alpha": [...]}``; a list of
             grids is also accepted). Tuned within every outer training fold by subject-wise inner CV; the chosen
-            parameters are recorded per fold. Use ``features__<param>`` to tune a per-fold feature transformer.
+            parameters are recorded per fold. Use ``features__<param>`` to tune the feature extractor (then fitted per
+            fold). Sequence models cannot be tuned yet (a clear error); tune their stage-1 model instead.
         inner_splits: Subject-wise inner folds for tuning.
         n_iter: Sample this many candidates (randomised search) instead of trying the whole grid.
         scoring: Inner selection metric (a scikit-learn scorer name).
-        n_jobs: Outer folds run in parallel (joblib semantics).
-        cache: Cache for computed features (keyed on the windows' flow fingerprint). With
-            ``Cache(models=True)`` each fold's fitted model is stored too (keyed by data, features, model and
-            training subjects): repeating an identical fit loads it instead, and :meth:`Evaluation.model` reloads it.
+        n_jobs: Folds evaluated at once, each in its own process (joblib semantics: 1 for one after another, -1 for
+            every CPU). By default (None) one per fold up to the number of CPUs, but one at a time when the model
+            parallelises itself (any ``n_jobs`` other than 1 inside it, such as a forest with ``n_jobs=-1``, or a
+            torch model) and for small evaluations; see :func:`default_jobs`. Results do not depend on it.
+        cache: Cache for computed features (keyed on the windows' flow fingerprint; windows without one get a
+            warning, as nothing can be cached for them). With ``Cache(models=True)`` each fold's fitted model is
+            stored too (keyed by data, features, model and training windows): repeating an identical fit loads it
+            instead, and :meth:`Evaluation.model` reloads it.
 
     Returns:
         The :class:`Evaluation`: a typed report of every metric, plus every out-of-fold prediction.
-    """
-    learned = features if isinstance(features, FoldFeatures) else None
-    if learned is not None:
-        learned.check(windows)
-    F = None if learned is not None else _precompute(windows, features, cache)
-    if features is None and windows.views:
-        logger.warning("Without features= the model sees only the {} scale of multi-scale windows", windows.scale)
-    if F is None and isinstance(features, Mapping):
-        raise ValueError("A per-scale features mapping must contain stateless feature specs only")
-    per_fold = (
-        None if learned is not None or F is not None or features is None or isinstance(features, np.ndarray)
-        else features
-    )  # fmt: skip
-    transformer = None if per_fold is None else _as_transformer(per_fold, windows)
-    estimator = _assemble(model, transformer, grid_search, inner_splits, n_iter, scoring)
-    if strategy is None:
-        strategy = learned.folds if learned is not None else "loso"
-    if isinstance(strategy, str | Folds):
-        folds = Folds.make(windows, strategy) if isinstance(strategy, str) else strategy
-        if learned is not None:
-            learned.check(windows, folds)
-        splits, name = folds.indexed_splits(windows), folds.strategy
-    elif learned is not None:
-        raise ValueError("Learned features need Folds (their own, by default), not explicit splits")
-    else:
-        splits, name = list(enumerate(strategy)), "custom"
-    logger.info(
-        "Evaluating {} on {} ({} folds{}{})", type(model).__name__, windows, len(splits),
-        ", precomputed features" if F is not None else "", ", grid search" if grid_search is not None else "",
-    )  # fmt: skip
-    classes = sorted(set(windows.y.tolist()))
-    X = windows.X if F is None else F
-    data_key = learned.key if learned is not None else _data_key(windows, features, F)
-
-    def inputs(fold: int) -> np.ndarray:
-        return learned.matrix(fold, windows) if learned is not None else X
-
-    results: list[tuple[FoldReport, pd.DataFrame]] = Parallel(n_jobs=n_jobs)(
-        delayed(_run_fold)(estimator, windows, inputs(i), i, s, classes, cache, data_key) for i, s in splits
-    )
-    return _finish(name, classes, results, _provenance(windows, features, estimator, data_key))
-
-
-@dataclass(repr=False)
-class Fitted:
-    """A model fitted on all of a set of windows, to predict others: another dataset, or new data without labels.
-
-    Made by :func:`fit`. :meth:`predict` gives every window's predicted label and class probabilities;
-    :meth:`evaluate` scores windows that have labels, with the same complete report as :func:`fit_evaluate` (one
-    fold, trained on one set of windows and tested on the other).
-
-    Attributes:
-        estimator: The fitted estimator (a pipeline with the feature extractor, when ``features`` was given).
-        classes: The classes it was trained on.
-        channels: The channel names it expects, in order.
-        length: Samples per window it expects.
-        dataset: The dataset it was trained on.
-        train_subjects: The subjects it was trained on.
-        n_train: Number of training windows.
-        fit_seconds: Time taken to fit.
-        best_params: The tuned parameters (with ``grid_search``), else None.
-        best_inner_score: Their subject-wise inner score, else None.
-        task: The task it predicts (the training windows' ``target``); windows with several tasks are scored on it.
-    """
-
-    estimator: Classifier
-    classes: tuple[str, ...]
-    channels: tuple[str, ...]
-    length: int
-    dataset: str
-    train_subjects: list[str]
-    n_train: int
-    fit_seconds: float
-    best_params: dict[str, JsonValue] | None = None
-    best_inner_score: float | None = None
-    features: object = None
-    task: str = ACTIVITY
-
-    def __repr__(self) -> str:
-        name = type(self.estimator).__name__
-        task = "" if self.task == ACTIVITY else f", task={self.task!r}"
-        return f"Fitted({name} on {self.dataset}: {self.n_train} windows, classes={len(self.classes)}{task})"
-
-    def _check(self, windows: Windows) -> None:
-        if tuple(windows.channel_names) != self.channels or windows.X.shape[2] != self.length:
-            raise ValueError(
-                f"Incompatible windows: the model expects channels {list(self.channels)} with {self.length} samples, "
-                f"got {list(windows.channel_names)} with {windows.X.shape[2]}; harmonise the datasets first"
-            )
-
-    def _run(self, windows: Windows, classes: list[str]) -> tuple[pd.DataFrame, float]:
-        self._check(windows)
-        t0 = time.perf_counter()
-        sequences = windows.sequences if _sequence_model(self.estimator) else None
-        pred, proba = _predict(self.estimator, windows.X, classes, sequences)
-        seconds = time.perf_counter() - t0
-        return _prediction_frame(windows, np.arange(len(windows)), pred, proba, classes, 0), seconds
-
-    def predict(self, windows: Windows) -> pd.DataFrame:
-        """Every window's prediction: ``index, subject, session, start, y_true, y_pred`` and ``proba__<class>``.
-
-        ``y_true`` is the window's label as given (``""`` for unlabelled windows), for the model's :attr:`task` when the
-        windows have it; probabilities are there when the model has ``predict_proba``.
-
-        Raises:
-            ValueError: If the windows do not have the channels and length the model was trained on.
-        """
-        if self.task in windows.task_names:
-            windows = windows.task(self.task, labelled=False)
-        frame, _ = self._run(windows, list(self.classes))
-        return frame.drop(columns="fold")
-
-    def evaluate(self, windows: Windows) -> Evaluation:
-        """Predict labelled windows and score them: an :class:`Evaluation` with one fold (strategy ``"transfer"``).
-
-        Windows with several tasks are scored on the model's :attr:`task` (those labelled for it).
-
-        Raises:
-            ValueError: If the windows do not have the channels and length the model was trained on.
-            KeyError: If the windows have no labels for the model's task.
-        """
-        windows = windows.task(self.task)
-        classes = sorted(set(self.classes) | set(windows.y.tolist()))
-        frame, seconds = self._run(windows, classes)
-        proba_cols = [f"{PROBA_PREFIX}{c}" for c in classes]
-        proba = frame[proba_cols].to_numpy(dtype=np.float64) if all(c in frame for c in proba_cols) else None
-        fold = FoldReport(
-            fold=0, train_subjects=self.train_subjects, test_subjects=sorted(set(windows.subjects.tolist())),
-            n_train=self.n_train, n_test=len(windows), fit_seconds=self.fit_seconds, predict_seconds=seconds,
-            train_dataset=self.dataset, test_dataset=windows.dataset, best_params=self.best_params,
-            best_inner_score=self.best_inner_score,
-            report=_with_segments(compute_report(windows.y, frame["y_pred"].to_numpy(), proba, classes), frame),
-        )  # fmt: skip
-        features = cast("FeatureSpec | None", self.features)
-        return _finish("transfer", classes, [(fold, frame)], _provenance(windows, features, self.estimator, None))
-
-
-def fit(
-    windows: Windows,
-    model: Classifier,
-    *,
-    features: str | FeatureSet | Component | TransformerMixin | None = None,
-    grid_search: ParamGrid | None = None,
-    inner_splits: int = 3,
-    n_iter: int | None = None,
-    scoring: str = "f1_macro",
-) -> Fitted:
-    """Fit a model on all of ``windows`` (their labelled ones), to predict other windows with.
-
-    The counterpart of :func:`fit_evaluate` for deployment: no test subjects are held out, so the model learns
-    from everyone. Predict new windows with ``fitted.predict(windows)`` (labels and class probabilities), or
-    score another labelled dataset with ``fitted.evaluate(windows)``.
-
-    Args:
-        windows: Training windows.
-        model: Any scikit-learn compatible classifier.
-        features: As in :func:`fit_evaluate`: a preset name, a FeatureSet, a Component or a transformer (fitted
-            here, on these windows).
-        grid_search: As in :func:`fit_evaluate`: tuned by subject-wise cross-validation on these windows.
-        inner_splits: Subject-wise folds for tuning.
-        n_iter: Randomised search candidates (instead of the full grid).
-        scoring: Inner selection metric.
-
-    Returns:
-        A :class:`Fitted` model.
-
-    Example:
-        >>> fitted = hd.fit(uci, model, features="hand_crafted")  # doctest: +SKIP
-        >>> fitted.predict(new_windows)[["y_pred", "proba__walking"]]  # doctest: +SKIP
-    """
-    windows = windows.labelled()
-    transformer = None if features is None else _as_transformer(features, windows)
-    est = clone(_assemble(model, transformer, grid_search, inner_splits, n_iter, scoring))
-    t0 = time.perf_counter()
-    _fit(est, windows.X, windows, slice(None))
-    seconds = time.perf_counter() - t0
-    best_params, best_score = _search_outcome(est)
-    return Fitted(
-        estimator=est, classes=tuple(sorted(set(windows.y.tolist()))), channels=tuple(windows.channel_names),
-        length=int(windows.X.shape[2]), dataset=windows.dataset, train_subjects=sorted(set(windows.subjects.tolist())),
-        n_train=len(windows), fit_seconds=seconds, best_params=best_params, best_inner_score=best_score,
-        features=features, task=windows.target,
-    )  # fmt: skip
-
-
-def fit_evaluate_transfer(
-    train: Windows,
-    test: Windows,
-    model: Classifier,
-    *,
-    features: str | FeatureSet | Component | TransformerMixin | None = None,
-    grid_search: ParamGrid | None = None,
-    inner_splits: int = 3,
-    n_iter: int | None = None,
-    scoring: str = "f1_macro",
-) -> Evaluation:
-    """Train on one set of windows (e.g. dataset A) and test on another (dataset B).
-
-    The same as ``fit(train, model, ...).evaluate(test)`` (see :func:`fit`).
-
-    Args:
-        train: Training windows.
-        test: Test windows with the same channel layout and window length.
-        model: Any scikit-learn compatible classifier.
-        features: As in :func:`fit_evaluate` (fitted on ``train`` only).
-        grid_search: As in :func:`fit_evaluate`; tuned on ``train`` by subject-wise CV.
-        inner_splits: Subject-wise inner folds for tuning.
-        n_iter: Randomised search candidates.
-        scoring: Inner selection metric.
-
-    Returns:
-        A single-fold :class:`Evaluation`.
 
     Raises:
-        ValueError: If the window shapes differ.
+        ValueError: For learned features on other windows or folds, a precomputed matrix of the wrong length, a
+            search over a sequence model, or ``features__`` parameters without a feature extractor to tune.
     """
-    if train.X.shape[1:] != test.X.shape[1:]:
-        raise ValueError(f"Incompatible shapes {train.X.shape} vs {test.X.shape}; harmonise the datasets first")
-    logger.info("Transfer {} -> {}", train.dataset, test.dataset)
-    fitted = fit(
-        train, model, features=features, grid_search=grid_search, inner_splits=inner_splits, n_iter=n_iter,
-        scoring=scoring,
+    check_model(model, grid_search)
+    all_classes = list(windows.classes)
+    windows, features, strategy, rows = _labelled(windows, features, strategy)
+    inputs = resolve(windows, features, cache, tuned=feature_params(grid_search))
+    if features is None and windows.views:
+        logger.warning("Without features= the model sees only the {} scale of multi-scale windows", windows.scale)
+    estimator = assemble(model, inputs.transformer, grid_search, inner_splits, n_iter, scoring)
+    learned = inputs.learned
+    if strategy is None:
+        strategy = learned.folds if learned is not None else "loso"
+    splits, name = _splits(windows, strategy, learned)
+    _warn_cache(cache, windows, inputs.data_key)
+    classes = sorted(set(windows.y.tolist()))
+    table = WindowTable.of(windows, rows, sequences=takes_sequences(estimator))
+    nbytes = inputs.X.nbytes + (len(windows) * len(learned.names) * 4 if learned is not None else 0)
+    jobs = n_jobs if n_jobs is not None else default_jobs(estimator, len(splits), len(windows), nbytes)
+    logger.info(
+        "Evaluating {} on {} ({} folds{}{}{})", type(model).__name__, windows, len(splits),
+        ", precomputed features" if inputs.precomputed else "", ", grid search" if grid_search else "",
+        f", {jobs} at once" if jobs != 1 else "",
     )  # fmt: skip
-    return fitted.evaluate(test)
+    store = model_store(cache) if inputs.data_key is not None else None
+    spec = spec_json(estimator) if store is not None else None
+
+    def fold_inputs(fold: int) -> np.ndarray | FoldInput:
+        return learned.fold_input(fold, windows) if learned is not None else inputs.X
+
+    outcomes: list[_Outcome] = Parallel(n_jobs=jobs)(
+        delayed(_run_fold)(
+            estimator, fold_inputs(i), table, i, s, classes, store, inputs.data_key, spec, windows.dataset
+        )
+        for i, s in splits
+    )
+    count_loads(cache, [o.loaded for o in outcomes if o.loaded is not None])
+    for o in outcomes:
+        _log_fold(o.report)
+    prov = provenance(windows, features, estimator, inputs.data_key)
+    return from_folds(name, classes, [(o.report, o.frame) for o in outcomes], prov, all_classes)

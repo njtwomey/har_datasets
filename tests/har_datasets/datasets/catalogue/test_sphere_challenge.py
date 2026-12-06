@@ -52,7 +52,7 @@ def times(ds, session):
 
 
 def test_build_puts_every_stream_on_the_grid(raw, home):
-    ds = sc.SphereChallenge(home=home).build(root=raw)
+    ds = sc.SphereChallenge(home=home).build(root=raw, strict=False)
     assert ds.fs == 20.0 and len(ds.channels) == 64 and ds.subjects == ["1"]
     # the accelerometer gap (8-10 s) splits the recording
     assert [s.meta["part"] for s in ds.sessions] == ["0", "1"]
@@ -65,10 +65,12 @@ def test_build_puts_every_stream_on_the_grid(raw, home):
     assert np.all(rssi[t < 4.9] == -60.0) and np.all(rssi[t > 5.1] == sc.RSSI_FLOOR)
     assert np.all(channel(ds, 0, "upstairs_ap.rssi.value") == sc.RSSI_FLOOR)
     assert np.all(channel(ds, 1, "lounge_ap.rssi.value") == -80.0)
-    # PIR: 1 inside the activation interval
+    # PIR: 1 inside the [start, end) activation interval, like the annotations: the grid point at 4.0 s is off
     pir = channel(ds, 0, "kitchen.pir.value")
     assert set(np.unique(pir)) == {0.0, 1.0}
-    np.testing.assert_array_equal(pir == 1.0, (t >= 2.0) & (t <= 4.0))
+    grid = np.round(t * ds.fs)  # whole grid steps, free of rounding
+    np.testing.assert_array_equal(pir == 1.0, (grid >= 2.0 * ds.fs) & (grid < 4.0 * ds.fs))
+    assert 4.0 * ds.fs in grid
     assert not channel(ds, 0, "hall.pir.value").any()
     # video: in view (and the features) only while detections are at most 1 s apart
     in_view = channel(ds, 0, "kitchen.video_in_view.value") == 1.0
@@ -83,7 +85,7 @@ def tv_last(raw):
 
 
 def test_labels_need_a_majority_of_the_annotators(raw, home):
-    ds = sc.SphereChallenge(home=home).build(root=raw)
+    ds = sc.SphereChallenge(home=home).build(root=raw, strict=False)
     t, labels = times(ds, 0), ds.sessions[0].labels
     walking, sitting = ds.classes.index("walking"), ds.classes.index("sitting")
     assert np.all(labels[t < 5.0] == walking)
@@ -104,6 +106,28 @@ def test_majority():
     assert sc.majority([one, other], t, ["a", "b"]).tolist() == ["a", "none", "none", "none"]
     with pytest.raises(KeyError, match="unknown annotation"):
         sc.majority([one], t, ["a"])
+
+
+def test_majority_counts_every_interval_of_an_annotator():
+    # a nested interval: the enclosing label holds again once the nested one ends
+    nested = pd.DataFrame({"start": [0.0, 3.0], "end": [10.0, 4.0], "name": ["a_walk", "t_turn"]})
+    t = np.array([1.0, 3.5, 5.0, 9.0, 10.0])
+    names = ["a_walk", "t_turn"]
+    assert sc.majority([nested], t, names).tolist() == ["a_walk", "t_turn", "a_walk", "a_walk", "none"]
+    # so a second annotator who agrees keeps those times labelled
+    agree = pd.DataFrame({"start": [0.0], "end": [10.0], "name": ["a_walk"]})
+    assert sc.majority([nested, agree], t, names).tolist() == ["a_walk", "none", "a_walk", "a_walk", "none"]
+    # overlapping intervals: the later one gives the name of the time they share; times need not be sorted
+    overlap = pd.DataFrame({"start": [4.0, 0.0], "end": [8.0, 6.0], "name": ["t_turn", "a_walk"]})
+    assert sc.majority([overlap], np.array([7.0, 1.0, 5.0]), names).tolist() == ["t_turn", "a_walk", "t_turn"]
+
+
+def test_pir_columns_are_read_by_name(raw, home):
+    seq = raw / "train" / "00001"
+    pd.read_csv(seq / "pir.csv")[["index", "name", "end", "start"]].to_csv(seq / "pir.csv", index=False)
+    ds = sc.SphereChallenge(home=home).build(root=raw, strict=False)
+    t = times(ds, 0)
+    np.testing.assert_array_equal(channel(ds, 0, "kitchen.pir.value") == 1.0, (t > 1.99) & (t < 3.99))
 
 
 def test_interpolate_marks_long_gaps_invalid():

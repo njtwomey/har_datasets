@@ -16,13 +16,19 @@ _EPS = 1e-12
 
 
 class _Spectrum:
-    """Windowed (tapered) one-sided power spectrum without the DC bin."""
+    """One-sided power spectrum of the mean-removed, tapered windows, without the DC bin.
+
+    Every bin but DC and (for an even length) Nyquist also stands for its negative frequency, so its power is
+    doubled, as in :func:`scipy.signal.periodogram`; the spectrum then sums to the signal's power.
+    """
 
     def __init__(self, X: FloatArray, fs: float, taper: str) -> None:
         n = X.shape[2]
         w = get_window(taper, n) if taper != "boxcar" else np.ones(n)
         centred = (X - X.mean(axis=2, keepdims=True)) * w
-        self.power: FloatArray = (np.abs(np.fft.rfft(centred, axis=2)) ** 2)[..., 1:]
+        power = np.abs(np.fft.rfft(centred, axis=2)) ** 2
+        power[..., 1 : (n + 1) // 2] *= 2.0  # interior bins: not DC, nor the Nyquist bin of an even length
+        self.power: FloatArray = power[..., 1:]
         self.freqs: FloatArray = np.fft.rfftfreq(n, d=1.0 / fs)[1:]
         self.n = n
 
@@ -66,8 +72,13 @@ SPECTRAL_STATISTICS: dict[str, Callable[[_Spectrum], FloatArray]] = {
 class SpectralFeatures(PerChannelFeatures):
     """Per-channel spectral shape statistics and band log-energies.
 
+    Band energies sum the power of the spectrum's bins (multiples of ``fs / n_timesteps``) by band: bin ``k`` is in
+    the band ``[lo, hi)`` with ``lo <= k fs / n_timesteps < hi``, and the last band also takes a bin on its upper
+    edge. The automatic bands run from the first bin to Nyquist, so together they hold every bin.
+
     Args:
-        fs: Sampling rate in Hz. Frequencies are reported in Hz (cycles/sample if ``None``).
+        fs: Sampling rate of the windows in Hz (required; feature specs and evaluations pass the windows' rate).
+            Frequencies are reported in Hz; pass ``fs=1`` for cycles per sample.
         statistics: Names from :data:`SPECTRAL_STATISTICS`; all by default.
         bands: Band edges in Hz, e.g. ``[0.3, 1, 3, 8, 20]`` gives four bands. If ``None``, ``n_bands``
             log-spaced bands spanning the spectrum are used.
@@ -78,7 +89,8 @@ class SpectralFeatures(PerChannelFeatures):
 
     def __init__(
         self,
-        fs: float | None = None,
+        *,
+        fs: float,
         statistics: Sequence[str] | None = None,
         bands: Sequence[float] | None = None,
         n_bands: int = 6,
@@ -100,22 +112,31 @@ class SpectralFeatures(PerChannelFeatures):
         return names
 
     def _band_edges(self) -> FloatArray:
-        fs = self.fs or 1.0
-        nyquist = fs / 2
         if self.bands is not None:
             return np.asarray(self.bands, dtype=np.float64)
         if self.n_bands <= 0:
             return np.zeros(0)
-        lowest = fs / self.n_timesteps_
-        return np.geomspace(lowest, nyquist, self.n_bands + 1)
+        return np.geomspace(self.fs / self.n_timesteps_, self.fs / 2, self.n_bands + 1)
+
+    def _band_masks(self) -> list[np.ndarray]:
+        """Which bins (``1 .. n_timesteps // 2``) each band holds, decided on bin indices.
+
+        Edges are compared in units of the bin spacing, snapped to a whole bin when within rounding of one: an edge
+        computed as ``fs / n`` may land an ulp above the first bin, which would then fall in no band.
+        """
+        n = self.n_timesteps_
+        pos = self._band_edges() * n / self.fs
+        pos = np.where(np.abs(pos - np.round(pos)) < 1e-6, np.round(pos), pos)
+        k = np.arange(1, n // 2 + 1)
+        last = len(pos) - 2
+        return [
+            (k >= lo) & ((k <= hi) if j == last else (k < hi)) for j, (lo, hi) in enumerate(itertools.pairwise(pos))
+        ]
 
     def _per_channel(self, X: FloatArray) -> FloatArray:
-        s = _Spectrum(X, self.fs or 1.0, self.taper)
+        s = _Spectrum(X, self.fs, self.taper)
         feats = [SPECTRAL_STATISTICS[name](s) for name in self._selected()]
-        edges = self._band_edges()
-        for lo, hi in itertools.pairwise(edges):
-            mask = (s.freqs >= lo) & (s.freqs < hi)
-            feats.append(np.log1p(s.power[..., mask].sum(axis=2) / s.n))
+        feats += [np.log1p(s.power[..., mask].sum(axis=2) / s.n) for mask in self._band_masks()]
         return np.stack(feats, axis=2)
 
     def _statistic_names(self) -> list[str]:

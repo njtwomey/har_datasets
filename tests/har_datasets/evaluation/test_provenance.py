@@ -26,7 +26,7 @@ def test_reports_record_provenance(dataset, tmp_path):
     assert p.features["preset"] == "statistical"
     assert "LogisticRegression" in json.dumps(p.model)
     assert {"python", "numpy", "scikit-learn"} <= set(p.versions) and p.created
-    assert r.report.schema_version == 2
+    assert r.report.schema_version == 3 and r.report.all_classes == list(w.classes)
     # windows saved and loaded keep their recipe
     back = hd.Windows.load(w.save(tmp_path / "w.npz"))
     assert back.recipe == w.recipe

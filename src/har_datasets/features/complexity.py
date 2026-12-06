@@ -36,11 +36,16 @@ def permutation_entropy(X: FloatArray, order: int = 3, delay: int = 1) -> FloatA
         Entropy in ``[0, 1]``.
     """
     emb = sliding_window_view(X, (order - 1) * delay + 1, axis=-1)[..., ::delay]
-    ranks = np.argsort(emb, axis=-1, kind="stable")
-    codes = (ranks * order ** np.arange(order)).sum(axis=-1)
+    # each pattern by its Lehmer code: how many later samples are below each sample, in the factorial number system;
+    # ties go to the earlier sample, as a stable sort orders them
+    codes = np.zeros(emb.shape[:-1], dtype=np.intp)
+    for i in range(order - 1):
+        below = (emb[..., i + 1 :] < emb[..., i : i + 1]).sum(axis=-1)
+        codes += below * math.factorial(order - 1 - i)
     n_patterns = math.factorial(order)
-    uniq = np.unique(codes)
-    p = np.stack([(codes == u).mean(axis=-1) for u in uniq], axis=-1)
+    lead, length = codes.shape[:-1], codes.shape[-1]
+    codes += (np.arange(int(np.prod(lead))) * n_patterns).reshape(*lead, 1)  # one run of codes per series
+    p = np.bincount(codes.ravel(), minlength=codes.size // length * n_patterns).reshape(*lead, n_patterns) / length
     ent = -(p * np.log(np.where(p > 0, p, 1.0))).sum(axis=-1)
     out: FloatArray = ent / np.log(n_patterns)
     return out
@@ -73,13 +78,13 @@ def higuchi_fd(X: FloatArray, kmax: int = 8) -> FloatArray:
     ks = np.arange(1, kmax + 1)
     log_l = []
     for k in ks:
+        lagged = np.abs(X[..., k:] - X[..., :-k])  # every lag-k difference; start m uses lagged[m::k]
         lengths = []
         for m in range(k):
-            idx = np.arange(m, n, k)
-            if len(idx) < 2:
+            steps = len(range(m, n - k, k))
+            if steps < 1:
                 continue
-            seg = np.abs(np.diff(X[..., idx], axis=-1)).sum(axis=-1)
-            lengths.append(seg * (n - 1) / ((len(idx) - 1) * k) / k)
+            lengths.append(lagged[..., m::k].sum(axis=-1) * (n - 1) / (steps * k) / k)
         log_l.append(np.log(np.maximum(np.mean(lengths, axis=0), _EPS)))
     y = np.stack(log_l, axis=-1)
     x = np.log(1.0 / ks)
@@ -98,6 +103,10 @@ COMPLEXITY_FEATURES: dict[str, Callable[[FloatArray], FloatArray]] = {
     "petrosian_fd": petrosian_fd,
     "higuchi_fd": higuchi_fd,
 }
+
+
+#: the Hjorth parameters: which of :func:`hjorth`'s results each is
+_HJORTH = {"hjorth_activity": 0, "hjorth_mobility": 1, "hjorth_complexity": 2}
 
 
 class ComplexityFeatures(PerChannelFeatures):
@@ -120,7 +129,13 @@ class ComplexityFeatures(PerChannelFeatures):
         return names
 
     def _per_channel(self, X: FloatArray) -> FloatArray:
-        return np.stack([COMPLEXITY_FEATURES[n](X) for n in self._selected()], axis=2)
+        selected = self._selected()
+        parameters = hjorth(X) if set(selected) & set(_HJORTH) else None  # all three at once
+        columns = [
+            parameters[_HJORTH[n]] if parameters is not None and n in _HJORTH else COMPLEXITY_FEATURES[n](X)
+            for n in selected
+        ]
+        return np.stack(columns, axis=2)
 
     def _statistic_names(self) -> list[str]:
         return self._selected()

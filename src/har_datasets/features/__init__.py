@@ -15,25 +15,26 @@ Each module is one family of features; every extractor maps ``(n_windows, n_chan
 * :mod:`~har_datasets.features.complexity`: Hjorth parameters, permutation entropy, fractal dimensions
 * :mod:`~har_datasets.features.correlation`: cross-channel correlation
 * :mod:`~har_datasets.features.ecdf`, :mod:`~har_datasets.features.raw`: ECDF and raw representations
-* :mod:`~har_datasets.features.learned`: learned (stateful, fitted per fold) features such as sparse coding
-* :mod:`~har_datasets.features.spec`: declarative feature sets (``FeatureSet``) and named presets
-* :mod:`~har_datasets.features.compute`: feature matrices for whole window sets, cached by provenance
+* :mod:`~har_datasets.features.learned`: learned (stateful, fitted per fold) features: sparse coding and a
+  convolutional autoencoder (the ``torch`` extra, imported only when it is fitted)
+* :mod:`~har_datasets.features.spec`: declarative feature sets (``FeatureSet``), named presets and ``make_features``
+* :mod:`~har_datasets.features.compute`: feature matrices for whole window sets, computed in parallel and cached by
+  provenance (on disk with a ``Cache``, else in memory: ``feature_memory``)
 """
 
 from har_datasets.features.autoregressive import AutocorrelationFeatures, AutoregressiveFeatures
 from har_datasets.features.base import PerChannelFeatures, WindowFeatures, check_windows
 from har_datasets.features.complexity import ComplexityFeatures
-from har_datasets.features.compute import compute_features, is_stateless
+from har_datasets.features.compute import FeatureMemory, compute_features, feature_memory, is_stateless
 from har_datasets.features.correlation import CorrelationFeatures
 from har_datasets.features.ecdf import ECDFFeatures
 from har_datasets.features.emd import EMDFeatures
 from har_datasets.features.filterbank import CepstralFeatures, FilterBankFeatures
-from har_datasets.features.learned import SparseCodingFeatures
+from har_datasets.features.learned import ConvAutoencoderFeatures, SparseCodingFeatures
 from har_datasets.features.norms import NormFeatures, SensorNormFeatures
 from har_datasets.features.peaks import PeakFeatures
-from har_datasets.features.presets import FEATURE_SETS, make_features
 from har_datasets.features.raw import Flatten
-from har_datasets.features.spec import EXTRACTORS, PRESETS, Extractor, FeatureSet
+from har_datasets.features.spec import EXTRACTORS, FEATURE_SETS, PRESETS, Extractor, FeatureSet, make_features, preset
 from har_datasets.features.spectral import SpectralFeatures
 from har_datasets.features.statistical import StatisticalFeatures
 from har_datasets.features.temporal import TemporalFeatures
@@ -47,10 +48,12 @@ __all__ = [
     "AutoregressiveFeatures",
     "CepstralFeatures",
     "ComplexityFeatures",
+    "ConvAutoencoderFeatures",
     "CorrelationFeatures",
     "ECDFFeatures",
     "EMDFeatures",
     "Extractor",
+    "FeatureMemory",
     "FeatureSet",
     "FilterBankFeatures",
     "Flatten",
@@ -66,6 +69,8 @@ __all__ = [
     "WindowFeatures",
     "check_windows",
     "compute_features",
+    "feature_memory",
     "is_stateless",
     "make_features",
+    "preset",
 ]

@@ -7,10 +7,13 @@ Every extractor is a scikit-learn transformer that accepts windows shaped
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Sequence
 from typing import ClassVar, Self
 
 import numpy as np
+from joblib import effective_n_jobs
+from joblib.parallel import get_active_backend
 from numpy.typing import ArrayLike
 from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.utils import Tags
@@ -24,6 +27,25 @@ def _as_3d(X: ArrayLike) -> np.ndarray:
     if arr.ndim != 3:
         raise ValueError(f"Expected windows shaped (n_windows, n_channels, n_timesteps), got {arr.shape}")
     return arr
+
+
+def workers(n_jobs: int | None, tasks: int) -> int:
+    """How many workers to run ``tasks`` with: ``n_jobs`` (joblib semantics), at most one per task.
+
+    None means every core (or what an enclosing :func:`joblib.parallel_config` sets). Inside a joblib worker (a fold
+    evaluated in parallel, or a batch of features) it is always one: the enclosing level already keeps the cores busy,
+    and more workers would only fight over them.
+
+    Example:
+        >>> workers(4, tasks=2), workers(1, tasks=10)
+        (2, 1)
+    """
+    backend, configured = get_active_backend()
+    if getattr(backend, "nesting_level", 0) > 0:
+        return 1
+    if n_jobs is None:
+        n_jobs = configured if configured is not None else -1
+    return max(1, min(int(effective_n_jobs(n_jobs)), tasks))
 
 
 def check_windows(X: ArrayLike) -> FloatArray:
@@ -55,11 +77,17 @@ class WindowFeatures(TransformerMixin, BaseEstimator):  # type: ignore[misc]
     Attributes:
         chunk_bytes: Upper bound on the float64 size of one batch of windows (``None``: a single batch).
             A class attribute rather than a parameter, so it is not part of the estimator's parameters.
+        holds_gil: Whether the work is mostly Python code run per window (holding the GIL), so that batches computed
+            in parallel need processes rather than threads (see :func:`~har_datasets.features.compute_features`).
+        execution_params: Parameters that change how the features are computed, never what (such as ``n_jobs``):
+            left out of cache keys.
         n_channels_: Number of channels seen during :meth:`fit`.
         n_timesteps_: Window length seen during :meth:`fit`.
     """
 
     chunk_bytes: ClassVar[int | None] = 16 * 2**20
+    holds_gil: ClassVar[bool] = False
+    execution_params: ClassVar[frozenset[str]] = frozenset()
     channel_names: Sequence[str] | None
     n_channels_: int
     n_timesteps_: int
@@ -88,10 +116,20 @@ class WindowFeatures(TransformerMixin, BaseEstimator):  # type: ignore[misc]
 
         Returns:
             Feature matrix shaped ``(n_windows, n_features)`` with non-finite values replaced by 0.
+
+        Raises:
+            ValueError: If the windows do not have the channel count and length seen by :meth:`fit`.
+
+        Warns:
+            UserWarning: With the count, when features are not finite (and were replaced by 0). Non-finite input
+                (NaN or inf in the windows) is the usual cause.
         """
         arr = _as_3d(X)
-        if arr.shape[1] != self.n_channels_:
-            raise ValueError(f"Fitted on {self.n_channels_} channels, got {arr.shape[1]}")
+        if arr.shape[1:] != (self.n_channels_, self.n_timesteps_):
+            raise ValueError(
+                f"Fitted on windows of {self.n_channels_} channels x {self.n_timesteps_} samples, "
+                f"got {arr.shape[1]} x {arr.shape[2]}"
+            )
         n = int(arr.shape[0])
         if n == 0:
             return np.zeros((0, len(self._feature_names())))
@@ -104,7 +142,17 @@ class WindowFeatures(TransformerMixin, BaseEstimator):  # type: ignore[misc]
                 out = np.empty((n, part.shape[1]), dtype=part.dtype)
             out[start : start + size] = part
         assert out is not None
-        return np.nan_to_num(out, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+        bad = ~np.isfinite(out)
+        if bad.any():
+            warnings.warn(
+                f"{type(self).__name__}: {int(bad.sum())} non-finite feature values in {int(bad.any(axis=1).sum())} "
+                f"of {n} windows, replaced by 0. Non-finite input is the usual cause: fill gaps in the sessions "
+                "with interpolate_missing (the Interpolate step) before windowing",
+                UserWarning,
+                stacklevel=2,
+            )
+            out[bad] = 0.0
+        return out
 
     def _chunk_windows(self, n_channels: int, n_timesteps: int) -> int:
         """Number of windows per batch passed to :meth:`_compute`."""

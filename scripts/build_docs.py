@@ -11,29 +11,35 @@ Usage: ``uv run scripts/build_docs.py [--docs-dir docs] [--readme README.md] [--
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, CliApp, SettingsConfigDict
 
+from har_datasets.core.activities import ACTIVITIES, ACTIVITY_GROUPS
 from har_datasets.core.info import DatasetInfo
-from har_datasets.core.vocabulary import ACTIVITIES, ACTIVITY_GROUPS, known_modalities
+from har_datasets.core.vocabulary import known_modalities
 from har_datasets.datasets.registry import get_info, list_datasets
 from har_datasets.logging import enable_logging, logger
 
 BEGIN, END = "<!-- datasets:begin -->", "<!-- datasets:end -->"
 
 
+def classes(mapping: dict[str, str | None]) -> list[str]:
+    """The classes of a native label -> class mapping (None marks unlabelled samples)."""
+    return sorted({c for c in mapping.values() if c is not None})
+
+
 def summary_table(infos: list[DatasetInfo]) -> str:
     """Markdown table with one row per dataset."""
     rows = [
-        "| Dataset | Year | Subjects | Rate (Hz) | Placements | Modalities | Activities |",
-        "| --- | --- | ---: | ---: | --- | --- | ---: |",
+        "| Dataset | Year | Subjects | Rate (Hz) | Placements | Modalities | Activities | Other tasks |",
+        "| --- | --- | ---: | ---: | --- | --- | ---: | --- |",
     ]
     rows += [
         f"| [`{i.name}`](docs/datasets.md#{i.name}) | {i.year} | {i.n_subjects} | {i.fs:g} | "
-        f"{', '.join(i.placements)} | {', '.join(i.modalities)} | {len(i.activities)} |"
+        f"{', '.join(i.placements)} | {', '.join(i.modalities)} | {len(i.activities)} | "
+        f"{', '.join(f'{task} ({len(classes(mapping))})' for task, mapping in i.tasks.items()) or '-'} |"
         for i in infos
     ]
     return "\n".join(rows)
@@ -80,6 +86,10 @@ def activities_page(infos: list[DatasetInfo]) -> str:
     for i in infos:
         for a in i.activities:
             present.setdefault(a, []).append(i.name)
+        for task, mapping in i.tasks.items():  # a task whose classes are activities, e.g. opportunity's gestures
+            for a in classes(mapping):
+                if a in ACTIVITIES and i.name not in present.get(a, []):
+                    present.setdefault(a, []).append(f"{i.name} (task `{task}`)")
     used: dict[str, list[str]] = {}
     for i in infos:
         for m in i.modalities:
@@ -111,7 +121,7 @@ class BuildDocs(BaseSettings):
 
     def cli_cmd(self) -> None:
         """Generate (or check) every page."""
-        enable_logging("INFO")
+        enable_logging("INFO", also=["__main__"])
         infos = [get_info(n) for n in list_datasets()]
         outputs = {
             self.docs_dir / "datasets.md": catalogue(infos),
@@ -127,8 +137,8 @@ class BuildDocs(BaseSettings):
         stale = [p for p, content in outputs.items() if not p.exists() or p.read_text() != content]
         if self.check:
             if stale:
-                logger.error("Out of date: {}. Run scripts/build_docs.py", [str(p) for p in stale])
-                sys.exit(1)
+                names = ", ".join(str(p) for p in stale)
+                raise SystemExit(f"Out of date: {names}. Regenerate them with `make docs` (scripts/build_docs.py).")
             logger.success("Docs are up to date")
             return
         for path, content in outputs.items():

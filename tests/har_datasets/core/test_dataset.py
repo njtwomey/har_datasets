@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import pickle
+import warnings
 from dataclasses import replace
 
 import numpy as np
@@ -10,7 +12,9 @@ import pytest
 
 import har_datasets as hd
 from har_datasets.core import dataset as dataset_module
-from har_datasets.core.dataset import HARDataset, concat
+from har_datasets.core import vocabulary as voc
+from har_datasets.core.dataset import HARDataset, Session, concat
+from har_datasets.core.info import ChannelSpec, imu
 
 
 def test_build_and_cache_roundtrip(dataset, home):
@@ -40,10 +44,33 @@ def test_select(dataset):
     assert {c.placement for c in wrist.channels} == {"wrist_right"}
     named = dataset.select(["chest.acc.z", "wrist_right.gyro.x"])
     assert named.channel_names == ("chest.acc.z", "wrist_right.gyro.x")
-    with pytest.raises(ValueError):
+    i, j = dataset.channel_names.index("chest.acc.z"), dataset.channel_names.index("wrist_right.gyro.x")
+    np.testing.assert_array_equal(named.sessions[0].data, dataset.sessions[0].data[:, [i, j]])
+    assert named.sessions[0].data.flags.c_contiguous
+    with pytest.warns(UserWarning, match="ankle"), pytest.raises(ValueError, match="matched no channels"):
         dataset.select(sites="ankle")
     with pytest.raises(KeyError):
         dataset.select(["nope.acc.x"])
+
+
+def test_select_checks_the_names_it_is_given(dataset):
+    with pytest.raises(ValueError, match="unknown modalities"):  # a typo
+        dataset.select(modalities=["acc", "gyroo"])
+    with pytest.raises(ValueError, match="unknown sites"):
+        dataset.select(sites=["wirst"])
+    with pytest.warns(UserWarning, match=r"\['mag'\] not in this dataset"):  # known, but this dataset has none
+        both = dataset.select(modalities=["acc", "mag"])
+    assert {c.modality for c in both.channels} == {"acc"}
+    with pytest.raises(ValueError, match="Duplicate channels"):
+        dataset.select(["chest.acc.x", "chest.acc.x"])
+
+
+def test_select_everything_is_the_dataset_itself(dataset):
+    assert dataset.select() is dataset
+    assert dataset.select(modalities=["acc", "gyro"]) is dataset
+    assert dataset.select(list(dataset.channel_names)) is dataset
+    reordered = dataset.select(list(reversed(dataset.channel_names)))
+    assert reordered is not dataset and reordered.channel_names == tuple(reversed(dataset.channel_names))
 
 
 def test_filter_and_relabel(dataset):
@@ -77,6 +104,29 @@ def test_to_frame(dataset):
     assert df["activity"].isna().sum() == 8 * 20 * 50
 
 
+def test_summary(dataset):
+    s = dataset.summary()
+    assert list(s.index) == ["0", "1", "2", "3"] and list(s.columns) == [
+        "<unlabelled>",
+        "running",
+        "sitting",
+        "walking",
+    ]
+    assert (s.loc["0"].to_numpy() == [40.0, 40.0, 80.0, 40.0]).all()  # seconds, over two trials of 5 x 20 s
+    assert s.to_numpy().sum() * dataset.fs == dataset.n_samples
+
+
+def test_to_frame_refuses_clashing_column_names(multitask):
+    clash = replace(multitask, sessions=tuple(replace(s, meta={"location": "x"}) for s in multitask.sessions))
+    with pytest.raises(ValueError, match="would share a column"):
+        clash.to_frame()
+    with pytest.raises(ValueError, match="reserved"):
+        replace(multitask.task("location"), target="time")
+    timed = replace(multitask, sessions=tuple(replace(s, meta={"time": "x"}) for s in multitask.sessions))
+    with pytest.raises(ValueError, match="would share a column"):
+        timed.to_frame()
+
+
 def test_concat(dataset):
     both = concat([dataset, dataset.relabel({"running": "jogging"})], name="both")
     assert len(both.sessions) == 16
@@ -84,12 +134,157 @@ def test_concat(dataset):
     assert both.subjects[0].startswith("synthetic:")
     with pytest.raises(ValueError):
         concat([dataset, dataset.resample(25)])
+    with pytest.raises(ValueError, match="Nothing"):
+        concat([])
+
+
+def test_concat_keeps_splits_and_refuses_merging_people(dataset):
+    other = replace(dataset, name="other")
+    both = concat([dataset, other])
+    assert both.splits == {"default": ("synthetic:3", "other:3")}
+    with pytest.raises(ValueError, match=r"Subjects \['0', '1', '2', '3'\] occur in several datasets"):
+        concat([dataset, other], prefix_subjects=False)
+    renamed = replace(other, sessions=tuple(replace(s, subject=f"b{s.subject}") for s in other.sessions))
+    plain = concat([dataset, renamed], prefix_subjects=False)
+    assert plain.subjects == ["0", "1", "2", "3", "b0", "b1", "b2", "b3"] and plain.splits == {"default": ("3",)}
 
 
 def test_is_frozen(dataset):
     assert isinstance(dataset, HARDataset)
     with pytest.raises(AttributeError):
         dataset.fs = 10
+    s = dataset.sessions[0]
+    for array in (s.data, s.labels):
+        assert not array.flags.writeable
+        with pytest.raises(ValueError, match="read-only"):
+            array[0] = 1
+
+
+def test_sessions_are_read_only_views_of_the_callers_arrays():
+    data, labels = np.zeros((10, 3), np.float32), np.zeros(10, np.int16)
+    s = Session(subject="1", data=data, labels=labels, tasks={"location": labels})
+    assert not s.data.flags.writeable and not s.labels.flags.writeable and not s.tasks["location"].flags.writeable
+    assert data.flags.writeable and labels.flags.writeable  # the caller's arrays are untouched
+    assert np.shares_memory(s.data, data)
+    converted = Session(subject="1", data=np.zeros((10, 3)), labels=np.zeros(10, np.int64))
+    assert converted.data.dtype == np.float32 and converted.labels.dtype == np.int16
+    with pytest.raises(TypeError, match="integer class codes"):
+        Session(subject="1", data=data, labels=np.zeros(10))
+    with pytest.raises(ValueError, match="fit in int16"):
+        Session(subject="1", data=data, labels=np.full(10, 40000))
+
+
+# ---------------------------------------------------------------- invariants
+
+CH = tuple(imu("wrist", modalities=("acc",)))
+
+
+def _ds(data=None, labels=None, classes=("a", "b"), channels=CH, fs=50.0, **kw) -> HARDataset:
+    data = np.zeros((100, 3), np.float32) if data is None else data
+    labels = np.zeros(len(data), np.int16) if labels is None else labels
+    return HARDataset(name="t", fs=fs, channels=channels, classes=classes,
+                      sessions=(Session(subject="1", data=data, labels=labels),), **kw)  # fmt: skip
+
+
+def test_invariants_are_enforced():
+    _ds()  # valid
+    with pytest.raises(ValueError, match="2 data columns for 3 channels"):
+        _ds(data=np.zeros((100, 2), np.float32))
+    with pytest.raises(ValueError, match="Duplicate channels"):
+        _ds(data=np.zeros((100, 6), np.float32), channels=CH + CH)
+    with pytest.raises(ValueError, match=r"codes span 5\.\.5"):
+        _ds(labels=np.full(100, 5, np.int16))
+    with pytest.raises(ValueError, match=r"codes span -2\.\.-2"):  # was silently read as the last class
+        _ds(labels=np.full(100, -2, np.int16))
+    with pytest.raises(ValueError, match="sampling rate must be positive"):
+        _ds(fs=0.0)
+    with pytest.raises(ValueError, match="sampling rate must be positive"):
+        _ds(fs=float("nan"))
+    with pytest.raises(ValueError, match="Duplicate classes"):
+        _ds(classes=("a", "a"))
+    ok = _ds(data=np.zeros((100, 3)), labels=np.ones(100, np.int64))  # converted to the documented types
+    assert ok.sessions[0].data.dtype == np.float32 and ok.sessions[0].labels.dtype == np.int16
+
+
+def test_task_invariants(multitask):
+    s = multitask.sessions[0]
+    bad = replace(s, tasks={"location": np.full(len(s), 7, np.int16)})
+    with pytest.raises(ValueError, match=r"location label codes span 7\.\.7"):
+        replace(multitask, sessions=(bad, *multitask.sessions[1:]))
+    with pytest.raises(ValueError, match="Duplicate classes of task 'location'"):
+        replace(multitask, tasks={"location": ("hall", "hall", "x")})
+    for reserved in ("subject", "session", "time"):
+        with pytest.raises(ValueError, match="reserved"):
+            replace(multitask, sessions=(), tasks={reserved: ()})
+
+
+# ---------------------------------------------------------------- storage
+
+
+def test_float_columns_use_byte_stream_split(dataset, tmp_path):
+    path = dataset.save(tmp_path / "ds")
+    meta = pq.ParquetFile(path / "data.parquet").metadata
+    names = [meta.schema.column(i).name for i in range(meta.num_columns)]
+    encodings = {names[i]: set(meta.row_group(0).column(i).encodings) for i in range(meta.num_columns)}
+    assert all("BYTE_STREAM_SPLIT" in encodings[c] for c in dataset.channel_names)
+    assert json.loads((path / "dataset.json").read_text())["n_samples"] == dataset.n_samples
+    assert sorted(p.name for p in path.iterdir()) == ["data.parquet", "dataset.json"]  # no temporary files
+
+
+@pytest.fixture
+def scratch_vocabulary(monkeypatch):
+    """Registrations made by a test are forgotten after it."""
+    monkeypatch.setattr(voc, "_REGISTERED", dict(voc._REGISTERED))
+    monkeypatch.setattr(voc, "_REGISTERED_SITES", dict(voc._REGISTERED_SITES))
+    return monkeypatch
+
+
+def _custom_dataset() -> HARDataset:
+    hd.register_modality("co2", "ppm", description="carbon dioxide")
+    hd.register_site("greenhouse", description="a room")
+    channels = (*CH, ChannelSpec(placement="greenhouse", modality="co2", axis="value", unit="ppm"))
+    return _ds(data=np.zeros((100, 4), np.float32), channels=channels)
+
+
+def _forget(monkeypatch) -> None:
+    """As a new process would be: the registrations are unknown."""
+    monkeypatch.setattr(voc, "_REGISTERED", {})
+    monkeypatch.setattr(voc, "_REGISTERED_SITES", {})
+    monkeypatch.setattr(voc, "_import_catalogue", lambda: False)
+
+
+def test_saved_datasets_carry_their_custom_vocabulary(scratch_vocabulary, tmp_path):
+    ds = _custom_dataset()
+    path = ds.save(tmp_path / "ds")
+    assert json.loads((path / "dataset.json").read_text())["vocabulary"] == {
+        "modalities": [{"name": "co2", "unit": "ppm", "kind": "scalar", "description": "carbon dioxide"}],
+        "sites": [{"name": "greenhouse", "on_body": False, "description": "a room"}],
+    }
+    _forget(scratch_vocabulary)
+    back = HARDataset.load(path)
+    assert back.channel_names == ds.channel_names and back.channels[-1].kind == "scalar"
+    assert "co2" in voc._REGISTERED and "greenhouse" in voc._REGISTERED_SITES
+
+
+def test_pickled_datasets_carry_their_custom_vocabulary(scratch_vocabulary):
+    """What a joblib or multiprocessing worker receives works there, without registering anything."""
+    blob = pickle.dumps(_custom_dataset())
+    _forget(scratch_vocabulary)
+    back = pickle.loads(blob)
+    assert back.channels[-1].kind == "scalar"
+    assert back.select(modalities=["co2"]).channel_names == ("greenhouse.co2.value",)
+    hd.register_modality("door", "1", kind="binary")
+    voc._REGISTERED["co2"] = voc.Modality("co2", "ppm", "binary")
+    with pytest.raises(ValueError, match="registered as binary"):
+        pickle.loads(blob)  # the data and this process disagree about what the channel is
+
+
+def test_datasets_without_custom_channels_pickle_as_before(dataset):
+    back = pickle.loads(pickle.dumps(dataset))
+    assert back.fingerprint == dataset.fingerprint and back.channel_names == dataset.channel_names
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        np.testing.assert_array_equal(back.sessions[0].data, dataset.sessions[0].data)
 
 
 def _assert_same(a: HARDataset, b: HARDataset) -> None:

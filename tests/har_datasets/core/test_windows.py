@@ -1,7 +1,26 @@
 from __future__ import annotations
 
+import json
+import pickle
+
 import numpy as np
 import pytest
+
+import har_datasets as hd
+from har_datasets.core import vocabulary as voc
+from har_datasets.core.info import ChannelSpec, imu
+from har_datasets.core.windows import View, Windows, concat_windows
+
+CH = tuple(imu("wrist", modalities=("acc",)))
+
+
+def _w(n: int = 3, **kw) -> Windows:
+    args = {
+        "X": np.zeros((n, 3, 10), np.float32), "y": np.array(["a"] * n), "subjects": np.array(["s1"] * n),
+        "sessions": np.zeros(n, np.int32), "start": np.arange(n, dtype=float), "purity": np.ones(n), "fs": 10.0,
+        "channels": CH, "classes": ("a",), "dataset": "d",
+    }  # fmt: skip
+    return Windows(**{**args, **kw})
 
 
 def test_subset(windows):
@@ -96,3 +115,116 @@ def test_concat_windows_keeps_every_task(windows, multitask):
     assert len(both.task("location")) == len(w.task("location"))
     with pytest.raises(ValueError, match="tasks"):
         concat_windows([w, w.task("location")], "x")
+
+
+def test_invariants_are_enforced():
+    _w()
+    with pytest.raises(ValueError, match="y has shape"):
+        _w(y=np.array(["a", "b"]))
+    with pytest.raises(ValueError, match="subjects has shape"):
+        _w(subjects=np.array(["1"]))
+    with pytest.raises(ValueError, match="3 channels, but 1 channel specs"):
+        _w(channels=CH[:1])
+    with pytest.raises(ValueError, match="Duplicate channels"):
+        _w(X=np.zeros((3, 6, 10), np.float32), channels=CH + CH)
+    with pytest.raises(ValueError, match="Duplicate classes"):
+        _w(classes=("a", "a"))
+    with pytest.raises(ValueError, match="must be positive"):
+        _w(fs=0.0)
+    with pytest.raises(ValueError, match="n_windows, n_channels, n_timesteps"):
+        _w(X=np.zeros((3, 30), np.float32))
+    with pytest.raises(ValueError, match="View '5s' has shape"):
+        _w(views={"5s": View(X=np.zeros((2, 3, 50), np.float32), fs=10.0)})
+    from har_datasets.core.windows import Track
+
+    with pytest.raises(ValueError, match="Task 'location' has 2 labels"):
+        _w(tasks={"location": Track(y=np.array(["x", "y"]), purity=np.ones(2), classes=("x", "y"))})
+    w = _w(X=np.zeros((3, 3, 10)), y=["a", "a", "a"], sessions=[0, 0, 1])  # converted to the documented types
+    assert w.X.dtype == np.float32 and w.y.dtype.kind == "U" and w.sessions.dtype == np.int32
+
+
+def test_arrays_are_read_only(windows):
+    for a in (windows.X, windows.y, windows.subjects, windows.sessions, windows.start, windows.purity):
+        assert not a.flags.writeable
+    with pytest.raises(ValueError, match="read-only"):
+        windows.X[0] = 0
+    sub = windows[np.arange(4)]
+    assert not sub.X.flags.writeable
+
+
+def test_splits_survive_a_round_trip(tmp_path):
+    w = _w(splits={"empty": (), "comma": ("a,b", "c")}, subjects=np.array(["a,b", "a,b", "c"]))
+    back = Windows.load(w.save(tmp_path / "w.npz"))
+    assert dict(back.splits) == {"empty": (), "comma": ("a,b", "c")}
+
+
+def test_windows_with_comma_joined_splits_still_load(tmp_path):
+    path = _w(splits={"default": ("s1",)}).save(tmp_path / "w.npz")
+    with np.load(path) as z:
+        old = {k: z[k] for k in z.files if k not in ("splits", "vocabulary")}
+    np.savez(tmp_path / "old.npz", **old, split_names=np.array(["default", "none"]), split_values=np.array(["s1", ""]))
+    assert dict(Windows.load(tmp_path / "old.npz").splits) == {"default": ("s1",), "none": ()}
+
+
+def test_concat_windows_checks_scales_handles_empty_parts_and_keeps_splits():
+    a = _w(2, views={"5s": View(X=np.zeros((2, 3, 50), np.float32), fs=10.0, offset=-4.0)})
+    b = _w(6, views={"5s": View(X=np.zeros((6, 3, 50), np.float32), fs=10.0, offset=0.0)})
+    with pytest.raises(ValueError, match=r"offset -4\.0 vs 0\.0"):  # was silently averaged
+        concat_windows([a, b], "x")
+    slower = _w(2, views={"5s": View(X=np.zeros((2, 3, 25), np.float32), fs=5.0, offset=-4.0)})
+    with pytest.raises(ValueError, match=r"fs 10\.0 vs 5\.0"):
+        concat_windows([a, slower], "x")
+    empty = _w(0, views={"5s": View(X=np.zeros((0, 3, 50), np.float32), fs=10.0, offset=-4.0)})
+    both = concat_windows([empty, a, empty], "x")
+    assert len(both) == 2 and both.views["5s"].offset == -4.0
+    assert len(concat_windows([empty, empty], "x")) == 0
+    s = concat_windows([_w(2, splits={"default": ("s1",)}), _w(2, splits={"default": ("s1",), "b": ("s2",)})], "x")
+    assert dict(s.splits) == {"default": ("s1",), "b": ("s2",)}
+
+
+def test_subsets_and_views_keep_the_recipe_without_a_fingerprint(multitask):
+    from har_datasets.transforms import make_multiscale_windows
+
+    w = multitask.window(2.0, 1.0, keep_unlabelled=True).with_fingerprint(None, '{"source": "x"}')
+    assert w.fingerprint is None
+    assert w.labelled().recipe == w.recipe
+    assert w.task("location").recipe == w.recipe
+    assert w.task("location", labelled=False).recipe == w.recipe
+    m = make_multiscale_windows(multitask, 1.0, [1, 4]).with_fingerprint(None, '{"source": "y"}')
+    assert m.view("4s").recipe == m.recipe and m.view("1s").recipe == m.recipe
+
+
+def test_switching_tasks_back_keeps_rows_only_without_dropping(multitask):
+    w = multitask.window(2.0, 1.0)
+    assert len(w.task("location").task("activity")) < len(w)  # the windows without a room are gone
+    back = w.task("location", labelled=False).task("activity")
+    assert len(back) == len(w)
+    np.testing.assert_array_equal(back.y, w.y)
+
+
+@pytest.fixture
+def scratch_vocabulary(monkeypatch):
+    monkeypatch.setattr(voc, "_REGISTERED", dict(voc._REGISTERED))
+    monkeypatch.setattr(voc, "_REGISTERED_SITES", dict(voc._REGISTERED_SITES))
+    return monkeypatch
+
+
+def _forget(monkeypatch) -> None:
+    monkeypatch.setattr(voc, "_REGISTERED", {})
+    monkeypatch.setattr(voc, "_REGISTERED_SITES", {})
+    monkeypatch.setattr(voc, "_import_catalogue", lambda: False)
+
+
+def test_windows_carry_their_custom_vocabulary(scratch_vocabulary, tmp_path):
+    hd.register_modality("door", "1", kind="binary")
+    hd.register_site("porch")
+    channels = (ChannelSpec(placement="porch", modality="door", axis="value", unit="1"),)
+    w = _w(X=np.zeros((3, 1, 10), np.float32), channels=channels)
+    path = w.save(tmp_path / "w.npz")
+    with np.load(path) as z:
+        assert json.loads(str(z["vocabulary"]))["modalities"][0]["kind"] == "binary"
+    blob = pickle.dumps(w)
+    _forget(scratch_vocabulary)
+    assert Windows.load(path).channels[0].kind == "binary"
+    _forget(scratch_vocabulary)
+    assert pickle.loads(blob).channels[0].kind == "binary" and "porch" in voc._REGISTERED_SITES

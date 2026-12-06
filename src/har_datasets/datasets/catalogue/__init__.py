@@ -1,7 +1,7 @@
 """The dataset catalogue: one module per dataset, each defining and registering a :class:`DatasetBuilder`.
 
 Importing this package registers every dataset. To add one, write a module here (see any existing one, or
-``src/demo/custom_dataset.py`` for a dataset defined outside the package) and import it below.
+``examples/custom_dataset.py`` for a dataset defined outside the package) and import it below.
 """
 
 from har_datasets.datasets.catalogue import (  # noqa: F401

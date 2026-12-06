@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from collections.abc import Iterator
+from itertools import pairwise
 from pathlib import Path
 
 import numpy as np
@@ -12,7 +13,18 @@ import pandas as pd
 
 from har_datasets.core.info import DatasetInfo, RemoteFile, imu
 from har_datasets.datasets.base import DatasetBuilder, RawSession
+from har_datasets.datasets.catalogue._signal import (
+    ANTI_ALIAS_ABOVE,
+    ANTI_ALIAS_CUTOFF,
+    LOWPASS_PADLEN,
+    grid_valid,
+    interp_columns,
+    lowpass,
+    runs,
+)
 from har_datasets.datasets.registry import register
+
+FS = 20.0
 
 INFO = DatasetInfo(
     name="wisdm19",
@@ -27,7 +39,7 @@ INFO = DatasetInfo(
         "volume={7}, pages={133190--133202}, year={2019}, doi={10.1109/ACCESS.2019.2940729}}"
     ),
     license="CC BY 4.0",
-    fs=20.0,
+    fs=FS,
     n_subjects=51,
     channels=(
         *imu("pocket", modalities=("acc", "gyro")),
@@ -75,9 +87,13 @@ INFO = DatasetInfo(
         "comparable across devices, and reset between activities for some subjects), whereas accel and gyro of the "
         "same device share a clock. Phone and watch start/stop together for each activity (start-offset minus "
         "end-offset between devices is <0.2 s for most activities), so each device's streams are aligned at that "
-        "device's accelerometer start for the activity; all four streams are then linearly resampled (np.interp, "
-        "no anti-alias filter) onto a uniform 20 Hz grid over their common interval. Native rates vary: phones "
-        "record at ~20, ~25 or ~50 Hz (gyro ~25 Hz) depending on the subject. Gaps > 1 s in any stream split the "
+        "device's accelerometer start for the activity. Native rates vary: phones record at ~20, ~25 or ~50 Hz "
+        "(gyro ~25 Hz) depending on the subject. A stream recorded faster than "
+        f"{ANTI_ALIAS_ABOVE * FS:g} Hz is first low-pass filtered against aliasing (4th-order zero-phase "
+        f"Butterworth at {ANTI_ALIAS_CUTOFF * FS:g} Hz, within pieces between gaps > 1 s); without it, 8-27% of a "
+        "50 Hz phone's power while walking or jogging lies above 10 Hz and would fold into the 0-10 Hz band for those "
+        "subjects only. All four streams are then linearly resampled (np.interp) onto a uniform "
+        f"{FS:g} Hz grid over their common interval. Gaps > 1 s in any stream split the "
         "session; shorter gaps are interpolated. "
         "Data issues handled: phone and watch files of subjects 1637-1640 are swapped in the archive (identified by "
         "the hand-motion variance during clapping, sampling rates and timestamp formats) and are swapped back; "
@@ -124,11 +140,24 @@ def _read(path: Path) -> pd.DataFrame:
     return df.sort_values("t", kind="stable")
 
 
-def _valid(t: np.ndarray, grid: np.ndarray) -> np.ndarray:
-    """Grid points that lie inside t's range and are not inside a gap longer than _MAX_GAP."""
-    idx = np.clip(np.searchsorted(t, grid), 1, len(t) - 1)
-    valid: np.ndarray = (grid >= t[0]) & (grid <= t[-1]) & (t[idx] - t[idx - 1] <= _MAX_GAP)
-    return valid
+def _lowpass(t: np.ndarray, values: np.ndarray, fs: float) -> np.ndarray:
+    """Anti-alias filter ``values`` (sampled at times ``t``, s) before resampling to ``fs``, if its rate needs it.
+
+    A stream whose median rate is above ``ANTI_ALIAS_ABOVE * fs`` is low-pass filtered at ``ANTI_ALIAS_CUTOFF * fs``
+    within each piece between gaps longer than ``_MAX_GAP`` (pieces too short for the filter's edge padding are left
+    as they are); other streams are returned unchanged.
+    """
+    if len(t) < 2:
+        return values
+    native = 1.0 / float(np.median(np.diff(t)))
+    if native <= ANTI_ALIAS_ABOVE * fs:
+        return values
+    out = values.astype(np.float64, copy=True)
+    bounds = [0, *(np.flatnonzero(np.diff(t) > _MAX_GAP) + 1).tolist(), len(t)]
+    for a, b in pairwise(bounds):
+        if b - a > LOWPASS_PADLEN:
+            out[a:b] = lowpass(values[a:b], ANTI_ALIAS_CUTOFF * fs, native)
+    return out
 
 
 @register
@@ -136,6 +165,8 @@ class WISDM19(DatasetBuilder):
     """Builder for WISDM 2019: one session per subject x activity, four streams resampled to 20 Hz."""
 
     info = INFO
+    #: 2: anti-alias filtering of streams recorded faster than 30 Hz
+    version = "2"
 
     def generate_sessions(self, root: Path) -> Iterator[RawSession]:
         """Yield aligned, uniformly resampled phone + watch sessions from the raw text files."""
@@ -159,20 +190,18 @@ class WISDM19(DatasetBuilder):
                 for device, sensor in _STREAMS:
                     origin = streams[(device, "accel")][code]["t"].iloc[0]
                     g = streams[(device, sensor)][code]
-                    times.append((g["t"].to_numpy() - origin) / 1e9)
-                    values.append(g[["x", "y", "z"]].to_numpy())
+                    t = (g["t"].to_numpy() - origin) / 1e9
+                    times.append(t)
+                    values.append(_lowpass(t, g[["x", "y", "z"]].to_numpy(), fs))
                 start = max(t[0] for t in times)
                 stop = min(t[-1] for t in times)
                 if stop - start < _MIN_LEN:
                     continue
                 grid = start + np.arange(int(np.floor((stop - start) * fs)) + 1) / fs
-                ok = np.logical_and.reduce([_valid(t, grid) for t in times])
-                data = np.column_stack(
-                    [np.interp(grid, t, v[:, j]) for t, v in zip(times, values, strict=True) for j in range(3)]
-                )
+                ok = np.logical_and.reduce([grid_valid(t, grid, _MAX_GAP) for t in times])
+                data = np.column_stack([interp_columns(grid, t, v) for t, v in zip(times, values, strict=True)])
                 # split at invalid grid points into contiguous runs
-                edges = np.flatnonzero(np.diff(np.concatenate([[0], ok.astype(np.int8), [0]])))
-                for seg, (a, b) in enumerate(zip(edges[::2], edges[1::2], strict=True)):
+                for seg, (a, b) in enumerate(zip(*runs(ok), strict=True)):
                     if (b - a) / fs < _MIN_LEN:
                         continue
                     yield RawSession(

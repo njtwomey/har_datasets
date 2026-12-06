@@ -9,13 +9,15 @@ from the coloured mark beside it, and every multi-series plot has a legend.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
+import numpy as np
 from matplotlib.artist import Artist
 from matplotlib.axes import Axes
 from matplotlib.colors import LinearSegmentedColormap
+from numpy.typing import ArrayLike
 
 #: categorical hues, in this order (blue, orange, aqua, yellow, magenta, green, violet, red)
 SERIES: tuple[str, ...] = ("#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647")
@@ -53,6 +55,42 @@ def class_styles(classes: Sequence[str]) -> dict[str, ClassStyle]:
     """
     n = len(SERIES)
     return {c: ClassStyle(SERIES[i % n], HATCHES[(i // n) % len(HATCHES)]) for i, c in enumerate(classes)}
+
+
+def draw_runs(
+    ax: Axes,
+    starts: ArrayLike,
+    ends: ArrayLike,
+    labels: ArrayLike,
+    styles: Mapping[str, ClassStyle],
+    y: tuple[float, float],
+    *,
+    linewidth: float = 0.0,
+) -> list[str]:
+    """Runs of labels as coloured bars, one collection per label, so thousands of runs draw in a blink.
+
+    Args:
+        ax: The axes.
+        starts: Start of each run (x data units).
+        ends: End of each run.
+        labels: Label of each run; a label without a style (unlabelled stretches) is drawn in :data:`MUTED`.
+        styles: Style per class (see :func:`class_styles`).
+        y: Bottom and height of the bars (y data units).
+        linewidth: Width of the white edge around each bar.
+
+    Returns:
+        The labels drawn, in order of first appearance.
+    """
+    s, e = np.asarray(starts, dtype=np.float64), np.asarray(ends, dtype=np.float64)
+    lab = np.asarray(labels).astype(str)
+    names, first, code = np.unique(lab, return_index=True, return_inverse=True)
+    for k in np.argsort(first):
+        mask = code == k
+        st = styles.get(str(names[k]))
+        bars = list(zip(s[mask].tolist(), (e[mask] - s[mask]).tolist(), strict=True))
+        ax.broken_barh(bars, y, facecolors=st.colour if st else MUTED, hatch=st.hatch if st else "",
+                       edgecolor="white", linewidth=linewidth)  # fmt: skip
+    return [str(names[k]) for k in np.argsort(first)]
 
 
 def sequential_cmap() -> LinearSegmentedColormap:

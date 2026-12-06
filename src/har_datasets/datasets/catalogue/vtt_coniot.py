@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
-from itertools import pairwise
 from pathlib import Path
 
 import numpy as np
@@ -13,6 +12,7 @@ import pandas as pd
 from har_datasets.core.info import ChannelSpec, DatasetInfo, RemoteFile, imu
 from har_datasets.core.vocabulary import GRAVITY
 from har_datasets.datasets.base import DatasetBuilder, RawSession
+from har_datasets.datasets.catalogue._signal import fill_gaps, segments
 from har_datasets.datasets.registry import register
 from har_datasets.logging import logger
 
@@ -122,41 +122,11 @@ INFO = DatasetInfo(
 )
 
 
-def _runs(mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Start (inclusive) and end (exclusive) indices of the True runs in ``mask``."""
-    d = np.diff(np.concatenate(([0], mask.astype(np.int8), [0])))
-    return np.flatnonzero(d == 1), np.flatnonzero(d == -1)
-
-
 def _segments(t: np.ndarray, x: np.ndarray) -> list[tuple[int, int]]:
     """Contiguous [start, stop) ranges without time gaps or NaN runs longer than 1 s, NaN edges trimmed."""
-    n = len(t)
-    keep = np.ones(n, dtype=bool)
-    for col in x.T:
-        for s, e in zip(*_runs(np.isnan(col)), strict=True):
-            if e - s > _MAX_GAP:
-                keep[s:e] = False
-    breaks = np.zeros(n, dtype=bool)
+    breaks = np.zeros(len(t), dtype=bool)
     breaks[1:] = np.diff(t) > 1.0
-    segs = []
-    for s, e in zip(*_runs(keep), strict=True):
-        cuts = [s, *(np.flatnonzero(breaks[s + 1 : e]) + s + 1).tolist(), e]
-        for a, b in pairwise(cuts):
-            ok = np.flatnonzero(~np.isnan(x[a:b]).any(axis=1))
-            if len(ok):
-                segs.append((a + int(ok[0]), a + int(ok[-1]) + 1))
-    return segs
-
-
-def _fill(x: np.ndarray) -> np.ndarray:
-    """Linearly interpolate interior NaNs column by column."""
-    x = x.copy()
-    idx = np.arange(len(x))
-    for col in x.T:
-        bad = np.isnan(col)
-        if bad.any():
-            col[bad] = np.interp(idx[bad], idx[~bad], col[~bad])
-    return x
+    return segments(np.isnan(x), breaks, max_run=_MAX_GAP)
 
 
 @register
@@ -189,7 +159,8 @@ class VTTConIot(DatasetBuilder):
             for part, (s, e) in enumerate(segs):
                 yield RawSession(
                     subject=user,
-                    data=_fill(x[s:e]),
+                    data=fill_gaps(x[s:e]),
                     labels=labels[s:e],
                     meta={"task": activity, "part": str(part)},
+                    t=t[s:e],
                 )

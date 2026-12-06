@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Sequence
 
 import lightning as L
@@ -50,8 +51,9 @@ class WindowDataset(Dataset[tuple[Tensor, Tensor]]):
     """
 
     def __init__(self, X: Float32Array, y: IntArray, augment: bool = False) -> None:
-        self.X = torch.from_numpy(np.ascontiguousarray(X, dtype=np.float32))
-        self.y = torch.from_numpy(np.asarray(y, dtype=np.int64))
+        # torch wants writable memory; windows are read-only, so copy only when needed
+        self.X = torch.from_numpy(np.require(X, dtype=np.float32, requirements=["C", "W"]))
+        self.y = torch.from_numpy(np.require(y, dtype=np.int64, requirements=["C", "W"]))
         self.augment = augment
 
     def __len__(self) -> int:
@@ -68,7 +70,8 @@ class HARDataModule(L.LightningDataModule):
     """Train/val/test loaders over windows, with standardisation fitted on the training split only.
 
     Validation data is held out *by subject* when subjects are known (so early stopping is not fooled by
-    near-duplicate overlapping windows of the same person), otherwise at random.
+    near-duplicate overlapping windows of the same person), otherwise at random, with a warning: overlapping windows
+    of one recording then sit on both sides, and validation is optimistic.
 
     Args:
         X: Windows shaped ``(n, channels, time)``.
@@ -142,6 +145,14 @@ class HARDataModule(L.LightningDataModule):
                 val_subjects = rng.permutation(subjects)[:n_val]
                 is_val = np.isin(self.subjects[idx], val_subjects)
                 return idx[~is_val], idx[is_val]
+        why = "no subjects were given" if self.subjects is None else f"only {len(subjects)} subject(s)"
+        warnings.warn(
+            f"Early stopping validates on random windows ({why}; a split by subject needs at least 3): overlapping "
+            "windows of one recording fall on both sides, so validation is optimistic. Pass subjects (groups=) or "
+            "val_fraction=0.",
+            UserWarning,
+            stacklevel=3,
+        )
         perm = rng.permutation(idx)
         n_val = max(1, int(fraction * len(idx)))
         return np.sort(perm[n_val:]), np.sort(perm[:n_val])

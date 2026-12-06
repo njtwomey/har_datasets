@@ -11,6 +11,7 @@ cold cache or a slower machine).
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import time
@@ -37,6 +38,7 @@ BUDGET = {
     "09_pooled_data": 1800,
     "10_alignment": 1800,
     "11_custom_modalities": 600,
+    "12_several_tasks": 900,
 }
 DEFAULT_BUDGET = 600
 
@@ -58,6 +60,23 @@ def output_text(nb: dict) -> str:
 
 def test_every_notebook_has_a_budget():  # part of the normal suite: a new notebook needs a budget
     assert {p.stem for p in NOTEBOOKS} == set(BUDGET)
+
+
+def build_script():
+    spec = importlib.util.spec_from_file_location("build_notebooks", ROOT / "scripts" / "build_notebooks.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("path", NOTEBOOKS, ids=[p.stem for p in NOTEBOOKS])
+def test_notebook_matches_its_source(path):  # part of the normal suite: edit notebooks/src, then make notebooks
+    script = build_script()
+    source = ROOT / "notebooks" / "src" / f"{path.stem}.py"
+    assert source.exists(), f"{path.name} has no source {source.relative_to(ROOT)}"
+    assert script.notebook_cells(path) == script.parse(source.read_text()), (
+        f"{path.name} differs from notebooks/src/{path.stem}.py: rebuild it with make notebooks NB={path.stem}"
+    )
 
 
 @pytest.mark.notebooks

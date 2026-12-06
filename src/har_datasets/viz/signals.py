@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import itertools
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -20,6 +19,7 @@ from har_datasets.viz.style import (
     MUTED,
     SERIES,
     class_styles,
+    draw_runs,
     legend_above,
     new_axes,
     style_axes,
@@ -39,6 +39,10 @@ _SUBPLOT_KEYS: dict[str, tuple[str, ...]] = {
 }
 #: axes of one sensor drawn in one colour: x solid, y dashed, z dotted
 _AXIS_STYLES = ("-", "--", ":", "-.")
+#: entries per row of the legend under an activity strip
+_LEGEND_COLUMNS = 6
+#: most points drawn per line by default: longer spans are drawn as min/max envelopes
+POINTS = 4000
 
 
 def _span(session: Session, fs: float, start: float, duration: float | None) -> tuple[int, int]:
@@ -92,12 +96,42 @@ def _layout(ds: HARDataset, idx: Sequence[int], subplots: Subplots) -> dict[str,
     return groups
 
 
-def _draw_lines(ax: Axes, ds: HARDataset, s: Session, span: tuple[int, int], lines: Sequence[_Line]) -> None:
+def envelope(y: np.ndarray, points: int | None) -> np.ndarray:
+    """Positions of the samples to draw so a line of ``y`` looks the same at the screen's resolution.
+
+    With more than ``points`` samples, ``y`` is cut into ``points / 2`` stretches of equal length (the last may be
+    shorter), and each keeps its minimum and its maximum, in time order: every peak and trough survives, and the line
+    covers what all the samples would cover at that resolution.
+
+    Args:
+        y: The samples.
+        points: Most positions returned (None: all of them).
+
+    Returns:
+        Sorted sample positions.
+    """
+    n = len(y)
+    if points is None or n <= max(points, 2):
+        return np.arange(n)
+    width = -(-n // max(points // 2, 1))  # samples per stretch
+    stretches = -(-n // width)
+    padded = np.concatenate([y, np.repeat(y[-1:], stretches * width - n)]).reshape(stretches, width)
+    base = np.arange(stretches) * width
+    lo, hi = base + padded.argmin(axis=1), base + padded.argmax(axis=1)
+    pairs = np.minimum(np.column_stack([np.minimum(lo, hi), np.maximum(lo, hi)]), n - 1)
+    return np.asarray(pairs.ravel(), dtype=np.intp)
+
+
+def _draw_lines(
+    ax: Axes, ds: HARDataset, s: Session, span: tuple[int, int], lines: Sequence[_Line], points: int | None
+) -> None:
     """Draw channels of one session over a sample span, with their unit (if they share one) as the y label."""
     a, b = span
     t = np.arange(a, b) / ds.fs
     for line in lines:
-        ax.plot(t, s.data[a:b, line.index], color=line.colour, linestyle=line.linestyle, linewidth=1.2,
+        y = s.data[a:b, line.index]
+        keep = envelope(y, points)
+        ax.plot(t[keep], y[keep], color=line.colour, linestyle=line.linestyle, linewidth=1.2,
                 label=line.label)  # fmt: skip
     units = {ds.channels[line.index].unit for line in lines}
     ax.set_ylabel(units.pop() if len(units) == 1 else "value")
@@ -113,6 +147,7 @@ def plot_signals(
     duration: float | None = None,
     ax: Axes | None = None,
     title: str | None = None,
+    points: int | None = POINTS,
 ) -> Axes:
     """Channels of one session over time.
 
@@ -124,6 +159,8 @@ def plot_signals(
         duration: Length of the span in seconds (default: to the end).
         ax: Axes to draw on (default: a new figure).
         title: Title (default: dataset, subject, session and what the channels share; ``""`` for none).
+        points: Most points drawn per line: a longer span is drawn as the minimum and maximum of short stretches
+            (see :func:`envelope`), which looks the same and keeps every peak (None: every sample).
 
     Returns:
         The axes.
@@ -133,7 +170,7 @@ def plot_signals(
     span = _span(s, ds.fs, start, duration)
     ax = new_axes(ax, (10, 3))
     ((shared, lines),) = _layout(ds, idx, None).items()
-    _draw_lines(ax, ds, s, span, lines)
+    _draw_lines(ax, ds, s, span, lines, points)
     ax.set_xlabel("time (s)")
     pad = legend_above(ax) if len(idx) > 1 else None  # never over the signal
     style_axes(ax)
@@ -152,27 +189,30 @@ def plot_labels(
     ax: Axes | None = None,
     legend: bool = True,
 ) -> Axes:
-    """The activity timeline of one session as a strip of coloured segments (unlabelled stretches in grey)."""
+    """The activity timeline of one session as a strip of coloured segments (unlabelled stretches in grey).
+
+    On its own figure (no ``ax``), the figure is tall enough for the time axis and the legend below it.
+    """
     s = ds.sessions[session]
     a, b = _span(s, ds.fs, start, duration)
     labels = s.labels[a:b].astype(np.int64)
     edges = np.flatnonzero(np.diff(labels)) + 1
     bounds = np.concatenate([[0], edges, [len(labels)]])
     styles = class_styles(ds.classes)
-    ax = new_axes(ax, (10, 0.8))
+    n_legend = len(np.unique(labels)) if legend else 0  # every class in view, unlabelled as one entry
+    rows = -(-n_legend // _LEGEND_COLUMNS)
+    ax = new_axes(ax, (10, 0.8 + (0.4 + 0.2 * rows if rows else 0.0)))
+    codes = labels[bounds[:-1]]
+    names = np.asarray([*ds.classes, ""], dtype=str)[np.where(codes < 0, -1, codes)]  # "": unlabelled (grey)
     seen: dict[str, Patch] = {}
-    for lo, hi in itertools.pairwise(bounds):
-        code = int(labels[lo])
-        t0, t1 = (a + lo) / ds.fs, (a + hi) / ds.fs
-        if code < 0:
-            ax.axvspan(t0, t1, facecolor=MUTED, edgecolor="white", linewidth=0)
-            seen.setdefault("unlabelled", Patch(facecolor=MUTED, label="unlabelled"))
-            continue
-        name = ds.classes[code]
-        st = styles[name]
-        ax.axvspan(t0, t1, facecolor=st.colour, hatch=st.hatch, edgecolor="white", linewidth=0)
-        seen.setdefault(name, Patch(facecolor=st.colour, hatch=st.hatch, edgecolor="white", label=name))
+    for name in draw_runs(ax, (a + bounds[:-1]) / ds.fs, (a + bounds[1:]) / ds.fs, names, styles, (0.0, 1.0)):
+        if name:
+            st = styles[name]
+            seen[name] = Patch(facecolor=st.colour, hatch=st.hatch, edgecolor="white", label=name)
+        else:
+            seen["unlabelled"] = Patch(facecolor=MUTED, label="unlabelled")
     ax.set_xlim(a / ds.fs, b / ds.fs)
+    ax.set_ylim(0, 1)
     ax.set_yticks([])
     for side in ("top", "right", "left"):
         ax.spines[side].set_visible(False)
@@ -186,7 +226,8 @@ def plot_labels(
         )  # under the ticks and "time (s)"
         ax.legend(
             handles=[seen[c] for c in order], frameon=False, fontsize="small", loc="upper left",
-            bbox_to_anchor=(0, 0), bbox_transform=below, ncols=min(len(order), 6), labelcolor=INK_SECONDARY,
+            bbox_to_anchor=(0, 0), bbox_transform=below, ncols=min(len(order), _LEGEND_COLUMNS),
+            labelcolor=INK_SECONDARY,
         )  # fmt: skip
     return ax
 
@@ -199,6 +240,7 @@ def plot_session(
     subplots: Subplots = "sensor",
     start: float = 0.0,
     duration: float | None = None,
+    points: int | None = POINTS,
 ) -> Figure:
     """The signals of one session, grouped into subplots, above its activity timeline (one shared time axis).
 
@@ -221,6 +263,8 @@ def plot_session(
             colour, the same in every subplot.
         start: Start of the span, in seconds from the session start.
         duration: Length of the span in seconds (default: to the end).
+        points: Most points drawn per line: a longer span is drawn as the minimum and maximum of short stretches
+            (see :func:`envelope`), which looks the same and keeps every peak (None: every sample).
 
     Returns:
         The figure: one axes per subplot, then the activity timeline.
@@ -238,7 +282,7 @@ def plot_session(
     # one legend for the figure when every subplot draws the same lines, else one beside each subplot
     shared = len({tuple((x.label, x.colour, x.linestyle) for x in lines) for lines in groups.values()}) == 1
     for ax, (name, lines) in zip(axes[:-1], groups.items(), strict=True):
-        _draw_lines(ax, ds, s, span, lines)
+        _draw_lines(ax, ds, s, span, lines, points)
         style_axes(ax)
         if len(lines) > 1 and not shared:
             ax.legend(

@@ -26,6 +26,7 @@ INFO = DatasetInfo(
         "recognition using wearable sensors}, author={Zhang, Mi and Sawchuk, Alexander A}, "
         "booktitle={Proceedings of the 2012 ACM Conference on Ubiquitous Computing}, pages={1036--1043}, year={2012}}"
     ),
+    license="None stated",
     fs=100.0,
     n_subjects=14,
     channels=tuple(imu("hip_right", modalities=("acc", "gyro"))),
@@ -55,6 +56,8 @@ INFO = DatasetInfo(
         "front right hip at 100 Hz. Each trial is a separate file containing a single activity."
     ),
     notes=(
+        "Licence: none is stated, neither on the homepage nor in the archive's Readme.txt; the homepage asks "
+        "users to refer to the paper, so cite it, and ask the authors before redistributing the data. "
         "Accelerometer converted from g to m/s^2 and gyroscope from deg/s to rad/s. Sensor axes: x along "
         "gravity, y along the walking direction, z perpendicular to both. Each trial is one session "
         "(session meta: ``trial``)."

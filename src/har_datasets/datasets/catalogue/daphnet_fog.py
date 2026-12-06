@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from itertools import pairwise
 from pathlib import Path
 
 import numpy as np
@@ -13,6 +12,7 @@ import pandas as pd
 from har_datasets.core.info import DatasetInfo, RemoteFile, imu
 from har_datasets.core.vocabulary import GRAVITY
 from har_datasets.datasets.base import DatasetBuilder, RawSession
+from har_datasets.datasets.catalogue._signal import fill_gaps, outside_long_runs, segments
 from har_datasets.datasets.registry import register
 from har_datasets.logging import logger
 
@@ -25,9 +25,8 @@ _GLITCH_MG = 6000.0
 _MAX_FILL = int(FS)  # invalid runs up to 1 s are interpolated; longer ones are cut out of the session
 _MAX_DT_MS = 1000.0  # timestamp jumps longer than this split a session
 
-FloatArray = npt.NDArray[np.float64]
-BoolArray = npt.NDArray[np.bool_]
-IntArray = npt.NDArray[np.int64]
+type FloatArray = npt.NDArray[np.float64]
+type BoolArray = npt.NDArray[np.bool_]
 
 INFO = DatasetInfo(
     name="daphnet_fog",
@@ -83,7 +82,8 @@ INFO = DatasetInfo(
         "22596 mg) in about 0.03% of rows, mostly on the ankle, while genuine values stay below about 5.5 g; "
         "both are treated as missing. Missing runs up to 1 s are linearly interpolated per sensor (the longest "
         "corrupted run is 20 samples, the longest short dropout 63); longer runs are cut out and split the "
-        "session (meta 'part'). Long dropouts: the thigh and lower-back sensors start streaming up to 7 s after "
+        "session (meta 'part'), and each session starts and ends on a row where all three sensors are valid. "
+        "Long dropouts: the thigh and lower-back sensors start streaming up to 7 s after "
         "the ankle in most runs (unlabelled set-up, trimmed); the thigh sensor is missing for the last 32,469 "
         "samples of S03R03 (all 21,121 labelled samples of that run, so the run is dropped) and the thigh and "
         "lower-back sensors for the last ~32,000 samples (8.3 min) of S10R01 (24,299 labelled samples lost). Segments "
@@ -93,26 +93,9 @@ INFO = DatasetInfo(
 )
 
 
-def _runs(mask: BoolArray) -> tuple[IntArray, IntArray]:
-    """Start (inclusive) and end (exclusive) indices of the True runs in ``mask``."""
-    d = np.diff(np.concatenate(([0], mask.astype(np.int8), [0])))
-    return np.flatnonzero(d == 1), np.flatnonzero(d == -1)
-
-
 def _invalid(acc: FloatArray) -> BoolArray:
     """Rows where one tri-axial sensor (``acc``: n x 3, mg) is not streaming or sent a corrupted packet."""
     return np.asarray((acc == 0).all(axis=1) | (np.abs(acc) > _GLITCH_MG).any(axis=1))
-
-
-def _fill(x: FloatArray, bad: BoolArray) -> FloatArray:
-    """Linearly interpolate the rows of ``x`` flagged in ``bad`` (edges held at the nearest valid row)."""
-    if not bad.any():
-        return x
-    idx = np.arange(len(x))
-    out = x.copy()
-    for j in range(x.shape[1]):
-        out[bad, j] = np.interp(idx[bad], idx[~bad], x[~bad, j])
-    return out
 
 
 def _sessions(path: Path) -> Iterator[RawSession]:
@@ -121,32 +104,28 @@ def _sessions(path: Path) -> Iterator[RawSession]:
     t, acc, labels = raw[:, 0], raw[:, 1:10], raw[:, 10].astype(np.int64)
     del raw
     subject, run = path.stem[:3], path.stem[4:].lstrip("0")
-    n = len(t)
-    bad = [_invalid(acc[:, 3 * i : 3 * i + 3]) for i in range(len(_PLACEMENTS))]
-    keep = np.ones(n, dtype=bool)
-    for b in bad:
-        for s, e in zip(*_runs(b), strict=True):
-            if e - s > _MAX_FILL:
-                keep[s:e] = False
-    jumps = np.flatnonzero(np.diff(t) > _MAX_DT_MS) + 1
-    for j in jumps:
+    bad = np.column_stack([_invalid(acc[:, 3 * i : 3 * i + 3]) for i in range(len(_PLACEMENTS))])
+    breaks = np.zeros(len(t), dtype=bool)
+    breaks[1:] = np.diff(t) > _MAX_DT_MS
+    for j in np.flatnonzero(breaks):
         logger.warning("daphnet_fog: {} has a {:.0f} ms gap at sample {}", path.name, t[j] - t[j - 1], j)
     part = 0
-    for s0, e0 in zip(*_runs(keep), strict=True):
-        cuts = [int(s0), *(int(j) for j in jumps if s0 < j < e0), int(e0)]
-        for s, e in pairwise(cuts):
-            seg_labels = labels[s:e]
-            if not (seg_labels > 0).any():
-                continue
-            cols = [_fill(acc[s:e, 3 * i : 3 * i + 3], b[s:e]) for i, b in enumerate(bad)]
-            yield RawSession(
-                subject=subject,
-                data=np.concatenate(cols, axis=1) * (GRAVITY / 1000.0),
-                labels=seg_labels,
-                meta={"run": run, "part": str(part)},
-            )
-            part += 1
-    lost = int(((labels > 0) & ~keep).sum())
+    # every piece starts and ends on a row where all three sensors are valid, so every gap left has a value on
+    # both sides
+    for s, e in segments(bad, breaks, max_run=_MAX_FILL):
+        seg_labels = labels[s:e]
+        if not (seg_labels > 0).any():
+            continue
+        cols = [fill_gaps(acc[s:e, 3 * i : 3 * i + 3], bad[s:e, i]) for i in range(len(_PLACEMENTS))]
+        yield RawSession(
+            subject=subject,
+            data=np.concatenate(cols, axis=1) * (GRAVITY / 1000.0),
+            labels=seg_labels,
+            meta={"run": run, "part": str(part)},
+            t=t[s:e] / 1000.0,
+        )
+        part += 1
+    lost = int(((labels > 0) & ~outside_long_runs(bad, _MAX_FILL)).sum())
     if lost:
         logger.info("daphnet_fog: {} loses {} labelled samples to sensor dropouts", path.name, lost)
 
@@ -156,6 +135,8 @@ class DaphnetFoG(DatasetBuilder):
     """Builder for Daphnet Freezing of Gait; see ``INFO`` for provenance and notes."""
 
     info = INFO
+    #: 2: sessions start and end on a row where all three sensors are valid
+    version = "2"
 
     def generate_sessions(self, root: Path) -> Iterator[RawSession]:
         """Yield the sessions of every run file (``dataset/S<ss>R<rr>.txt``) under ``root``."""

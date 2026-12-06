@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 
@@ -82,11 +83,85 @@ def test_sphere_registers_without_changing_the_builtin_vocabulary():
         assert site in voc.known_sites() and site not in voc.SITES
 
 
-def test_unknown_names_import_the_catalogue():
-    """A fresh process that meets a dataset's modality (reading saved windows, say) finds it in the catalogue."""
+def test_unknown_names_import_the_catalogue(monkeypatch):
+    """Files saved before datasets recorded their vocabulary: an unknown name imports the catalogue."""
+    voc._REGISTERED.pop("pir", None)
+    voc._REGISTERED_SITES.pop("kitchen", None)
+    imported = []
+
+    def fake_import(name: str) -> None:  # what importing the catalogue does: its modules register their names
+        imported.append(name)
+        voc._REGISTERED["pir"] = voc.Modality("pir", "1", "binary")
+        voc._REGISTERED_SITES["kitchen"] = voc.Site("kitchen", on_body=False)
+
+    monkeypatch.delitem(sys.modules, "har_datasets.datasets.catalogue")
+    monkeypatch.setattr(voc.importlib, "import_module", fake_import)
+    spec = hd.ChannelSpec(placement="kitchen", modality="pir", axis="value", unit="1")
+    assert spec.kind == "binary" and imported == ["har_datasets.datasets.catalogue"]
+    monkeypatch.setitem(sys.modules, "har_datasets.datasets.catalogue", object())  # imported: never again
+    assert voc.base_modality("no_such_thing") is None and len(imported) == 1
+
+
+def test_an_unknown_name_imports_the_catalogue_in_a_fresh_process():
+    """Importing the vocabulary does not import the catalogue (the package loads lazily), so the fallback is real."""
     code = (
-        "from har_datasets.core.info import ChannelSpec;"
-        "print(ChannelSpec(placement='kitchen', modality='pir', axis='value', unit='1').kind)"
+        "import json, sys; from har_datasets.core.vocabulary import get_modality; "
+        "before = 'har_datasets.datasets.catalogue' in sys.modules; kind = get_modality('pir').kind; "
+        "print(json.dumps([before, kind, 'har_datasets.datasets.catalogue' in sys.modules]))"
     )
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
-    assert out.stdout.strip() == "binary"
+    assert json.loads(out.stdout) == [False, "binary", True]
+
+
+def test_names_with_a_trailing_newline_are_rejected():
+    with pytest.raises(ValueError, match="Invalid site name"):
+        hd.register_site("porch\n")
+    with pytest.raises(ValueError, match="Invalid modality name"):
+        hd.register_modality("door\n", "1")
+    assert voc.base_modality("acc\n") is None
+    with pytest.raises(ValueError, match="Unknown modality"):
+        hd.ChannelSpec(placement="wrist", modality="acc\n", axis="x", unit="m/s^2")
+
+
+def test_registrations_travel_with_the_data():
+    hd.register_modality("co2", "ppm", description="carbon dioxide")
+    hd.register_site("porch", description="outside")
+    used = voc.used_vocabulary(["acc", "co2_lp", "co2"], ["wrist_left", "porch"])
+    assert used == {
+        "modalities": [{"name": "co2", "unit": "ppm", "kind": "scalar", "description": "carbon dioxide"}],
+        "sites": [{"name": "porch", "on_body": False, "description": "outside"}],
+    }
+    assert voc.used_vocabulary(["acc"], ["wrist"]) == {}
+    assert voc.vocabulary_key(["acc", "gyro"]) == ""
+    assert voc.vocabulary_key(["co2_lp", "acc"]) == "co2:scalar"
+    voc._REGISTERED.pop("co2")
+    voc._REGISTERED_SITES.pop("porch")
+    voc.register_vocabulary(used)
+    assert voc.get_modality("co2").unit == "ppm" and voc.parse_placement("porch") == ("porch", None)
+    voc.register_vocabulary(used)  # again: nothing happens
+    voc.register_vocabulary(None)
+    with pytest.raises(ValueError, match="registered as scalar"):
+        voc.register_vocabulary({"modalities": [{"name": "co2", "unit": "ppm", "kind": "binary"}]})
+    with pytest.raises(ValueError, match="on_body"):
+        voc.register_vocabulary({"sites": [{"name": "porch", "on_body": True}]})
+
+
+def test_a_fresh_process_reads_windows_with_custom_channels(tmp_path):
+    """Saved windows register what they use, so a new session needs no registration of its own."""
+    import numpy as np
+
+    from har_datasets.core.windows import Windows
+
+    hd.register_modality("co2", "ppm", kind="scalar")
+    hd.register_site("porch")
+    n = 4
+    w = Windows(
+        X=np.zeros((n, 1, 5), np.float32), y=np.array(["a"] * n), subjects=np.array(["1"] * n),
+        sessions=np.zeros(n, np.int32), start=np.zeros(n), purity=np.ones(n), fs=10.0,
+        channels=(hd.ChannelSpec(placement="porch", modality="co2", axis="value", unit="ppm"),), classes=("a",),
+        dataset="d",
+    )  # fmt: skip
+    path = w.save(tmp_path / "w.npz")
+    code = "import sys; from har_datasets.core.windows import Windows; print(Windows.load(sys.argv[1]).channel_names)"
+    out = subprocess.run([sys.executable, "-c", code, str(path)], capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "('porch.co2.value',)"

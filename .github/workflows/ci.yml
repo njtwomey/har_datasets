@@ -2,17 +2,113 @@ name: CI
 
 on:
   push:
-    branches: [master, main]
+    branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# a newer push to a pull request cancels its older runs; runs on main always finish
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  # the mkdocs plugins print notices about MkDocs 2 on every build; the site pins MkDocs 1
+  NO_MKDOCS_2_WARNING: "1"
+  DISABLE_MKDOCS_2_WARNING: "true"
 
 jobs:
-  check:
+  checks:
+    name: Lint, types, generated docs and site
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v6
         with:
+          python-version: "3.12"
           enable-cache: true
-      - run: uv python install 3.12
-      - run: make install
-      - run: make check
+      - run: uv sync --locked --all-extras --group docs
+      - run: make lint
+      - run: make typecheck
+      - run: make docs-check
+      - run: make site
+
+  tests:
+    name: Tests (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python: ["3.12", "3.13", "3.14"]
+        include:
+          - os: macos-latest
+            python: "3.12"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ matrix.python }}
+          enable-cache: true
+      # on Linux, torch comes from the CPU index (see [tool.uv.sources] in pyproject.toml)
+      - run: uv sync --locked --all-extras
+      - name: Fast tests, with the coverage floor on Linux / Python 3.12
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
+        run: make coverage
+      - name: Fast tests
+        if: matrix.os != 'ubuntu-latest' || matrix.python != '3.12'
+        run: uv run pytest -m "not slow" -p no:cacheprovider
+
+  lowest:
+    name: Lowest direct dependency versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      # resolves afresh with the lowest versions pyproject.toml allows (the lock file is not used)
+      - run: uv sync --resolution lowest-direct --extra viz
+      - run: uv run --no-sync python -c "import numpy, pandas, scipy, sklearn, pydantic; print(numpy.__version__, pandas.__version__, scipy.__version__, sklearn.__version__, pydantic.__version__)"
+      - run: uv run --no-sync pytest -m "not slow" -p no:cacheprovider
+
+  wheel:
+    name: Wheel without extras
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: uv build
+      # the same checks as the release workflow, before a tag is pushed
+      - name: Smoke test the wheel without extras
+        run: |
+          uv venv "$RUNNER_TEMP/smoke" --python 3.12
+          uv pip install --python "$RUNNER_TEMP/smoke/bin/python" dist/*.whl "pytest>=8"
+          "$RUNNER_TEMP/smoke/bin/python" -c "import har_datasets as hd; print(hd.__version__)"
+          "$RUNNER_TEMP/smoke/bin/har" --help
+          "$RUNNER_TEMP/smoke/bin/python" -m pytest tests -m "not slow" -p no:cacheprovider -q
+
+  # One status for branch protection ("check" is required on main): it passes only when every job above passed.
+  check:
+    name: check
+    if: always()
+    needs: [checks, tests, lowest, wheel]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every job passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "results: $RESULTS"
+          for result in $RESULTS; do
+            if [ "$result" != "success" ]; then exit 1; fi
+          done

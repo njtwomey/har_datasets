@@ -4,21 +4,25 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
+from scipy.optimize import minimize
 from scipy.signal import butter, sosfiltfilt
 from scipy.spatial.transform import Rotation
 
 from har_datasets.core.dataset import HARDataset, Session
 from har_datasets.core.info import imu
-from har_datasets.flows import AddJerk, AddMagnitude, Exclude, Lowpass
-from har_datasets.transforms import add_tilt, vertical_horizontal
+from har_datasets.flows import AddJerk, AddMagnitude, Exclude, Lowpass, Rotate
+from har_datasets.transforms import add_tilt, drop_unlabelled, make_windows, vertical_horizontal
 from har_datasets.transforms.orientation import (
     Alignment,
     align,
+    as_rotation,
     cube_rotations,
     gyro_agreement,
     rotate,
     rotation_angle,
+    signatures,
 )
+from har_datasets.transforms.orientation import alignment as AL
 
 
 def test_vertical_horizontal_is_rotation_invariant(dataset):
@@ -29,7 +33,7 @@ def test_vertical_horizontal_is_rotation_invariant(dataset):
     # rotate the accelerometer about a random axis: the derived channels should not change
     theta = 0.7
     rot = np.array([[np.cos(theta), -np.sin(theta), 0], [np.sin(theta), np.cos(theta), 0], [0, 0, 1]])
-    acc = [dataset.channel_names.index(f"chest.acc.{a}") for a in "xyz"]
+    acc = [dataset.channel_names.index(f"wrist_right.acc.{a}") for a in "xyz"]
     data = dataset.sessions[0].data.copy()
     data[:, acc] = data[:, acc] @ rot.T
     rotated = replace(dataset, sessions=(replace(dataset.sessions[0], data=data), *dataset.sessions[1:]))
@@ -43,6 +47,19 @@ def test_tilt_channels(dataset):
     assert {"chest.tilt.pitch", "chest.tilt.roll"} <= set(out.channel_names)
     i = out.channel_names.index("chest.tilt.pitch")
     assert np.abs(out.sessions[0].data[:, i]).max() <= np.pi / 2 + 1e-6
+
+
+@pytest.mark.parametrize(("pitch", "roll"), [(0.0, 0.0), (0.4, 0.0), (0.0, -0.7), (-0.3, 1.1)])
+def test_tilt_of_a_still_device(pitch, roll):
+    # gravity seen from a device pitched and rolled: g (-sin p, cos p sin r, cos p cos r)
+    g = 9.81 * np.array([-np.sin(pitch), np.cos(pitch) * np.sin(roll), np.cos(pitch) * np.cos(roll)])
+    data = np.tile(g, (500, 1)).astype(np.float32)
+    session = Session(subject="1", data=data, labels=np.zeros(500, dtype=np.int16))
+    ds = HARDataset(name="still", fs=50.0, channels=tuple(imu("wrist", modalities=("acc",))), classes=("sitting",),
+                    sessions=(session,))  # fmt: skip
+    out = add_tilt(ds).sessions[0].data
+    np.testing.assert_allclose(out[:, 3], pitch, atol=1e-5)
+    np.testing.assert_allclose(out[:, 4], roll, atol=1e-5)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -193,3 +210,178 @@ def test_alignment_applies_alike_to_datasets_and_windows(dataset):
         Alignment.random(dataset, "subject").apply(
             replace(dataset, sessions=tuple(replace(s, subject="someone else") for s in dataset.sessions))
         )
+
+
+def _with_setup_periods(ds: HARDataset, turn: np.ndarray, *, labelled: bool) -> HARDataset:
+    """``ds`` whose sessions begin with a quarter in another orientation (the device in the hand), unlabelled or not."""
+    sessions = []
+    for s in ds.sessions:
+        data, labels, q = s.data.astype(np.float64), s.labels.copy(), len(s) // 4
+        data[:q] = np.hstack([data[:q, :3] @ turn.T, data[:q, 3:] @ turn.T])
+        if not labelled:
+            labels[:q] = -1
+        sessions.append(replace(s, data=data.astype(np.float32), labels=labels))
+    return replace(ds, sessions=tuple(sessions))
+
+
+def test_target_rotations_do_not_depend_on_its_labels():
+    turn = Rotation.from_rotvec([0, 1.2, 0]).as_matrix()
+    ds = _with_setup_periods(_anisotropic(sessions=4), turn, labelled=True)
+    # the same signals, but session 3's set-up period is unlabelled (as annotations of a test subject might show)
+    relabelled = replace(
+        ds, sessions=(*ds.sessions[:3], _with_setup_periods(ds, np.eye(3), labelled=False).sessions[3])
+    )
+    for reference in (None, _anisotropic(sessions=2, seed=0)):
+        a, b = align(ds, reference, by="session"), align(relabelled, reference, by="session")
+        for key, r in a.rotations.items():
+            np.testing.assert_array_equal(b.rotations[key], r)
+
+
+def test_reference_labels_choose_its_samples():
+    turn = Rotation.from_rotvec([0, 1.2, 0]).as_matrix()
+    clean = _anisotropic()
+    reference = _with_setup_periods(clean, turn, labelled=False)
+    r = Rotation.from_rotvec([0.4, -0.9, 1.3]).as_matrix()
+    target = rotate(clean, r)
+    labelled = align(target, reference, by="dataset")  # samples="labelled": the reference's set-up periods left out
+    every = align(target, reference, by="dataset", samples="all")
+    (key,) = labelled.rotations
+    assert rotation_angle(labelled.rotations[key] @ r) < 1.0
+    assert rotation_angle(every.rotations[key] @ r) > 2.0
+
+
+def test_signatures_and_align_on_windows():
+    ds = _anisotropic(sessions=4, n=4000)  # 80 s per session: 2 s windows tile every sample
+    w = ds.window(2.0, 2.0)
+    for by in ("session", "subject", "dataset"):
+        of_ds, of_windows = signatures(ds, by), signatures(w, by)
+        assert of_ds.keys() == of_windows.keys()
+        for key, s in of_ds.items():
+            assert of_windows[key].n == s.n == sum(len(x) for x in ds.sessions) // len({k for k, _ in of_ds})
+            for m in s.first:
+                np.testing.assert_allclose(of_windows[key].first[m], s.first[m], rtol=1e-9)
+            for pair in s.second:
+                np.testing.assert_allclose(of_windows[key].second[pair], s.second[pair], rtol=1e-9)
+    r = Rotation.from_rotvec([0.4, -0.9, 1.3]).as_matrix()
+    found = align(rotate(w, r), w, by="dataset")  # the docstring's example: windows to windows
+    (key,) = found.rotations
+    assert rotation_angle(found.rotations[key] @ r) < 1.0
+    shared = align(rotate(w, r), by="session")
+    assert shared.layout is not None and not shared.layout.exact  # windows only bound their sessions' lengths
+    shared.apply(rotate(w, r))
+
+
+def test_alignment_by_session_refuses_other_sessions(dataset):
+    alignment = align(dataset, by="session", rotations="cube")
+    alignment.apply(dataset)  # the same sessions
+    alignment.apply(dataset.window(2.0, 1.0))  # their windows
+    alignment.inverse().apply(dataset)
+    split = drop_unlabelled(dataset)  # each session cut in two around its unlabelled stretch: positions shift
+    with pytest.raises(ValueError, match=r"estimated on other sessions \(8 sessions then, 16 now\)"):
+        alignment.apply(split)
+    of_split = align(split, by="session", rotations="cube")
+    with pytest.raises(ValueError, match=r"session '0/0': 40.00 s long then, a window starting at 98.00 s now"):
+        of_split.apply(dataset.window(2.0, 1.0))  # windows reaching past where the session now ends
+    assert align(dataset, by="subject").layout is None  # subjects are known by name, not position
+
+
+def test_rotations_at_printed_precision_are_accepted_and_made_exact(dataset):
+    exact = Rotation.from_rotvec([0.3, -1.2, 0.8]).as_matrix()
+    printed = np.round(exact, 4)  # as copied from a table or a paper
+    r = as_rotation(printed)
+    np.testing.assert_allclose(r @ r.T, np.eye(3), atol=1e-12)
+    assert np.linalg.det(r) == pytest.approx(1.0, abs=1e-12)
+    np.testing.assert_allclose(r, exact, atol=1e-4)
+    turned = Rotate(rotation=printed.tolist())(dataset)  # the flow step accepts it, and turns by the exact rotation
+    np.testing.assert_array_equal(turned.sessions[0].data, rotate(dataset, r).sessions[0].data)
+    with pytest.raises(ValueError, match="orthonormal"):
+        as_rotation(printed * 1.01)
+
+
+def _random_moments(rng, blocks):
+    """Moments as :meth:`Signature.moments` gives them: a unit direction and unit-norm covariance blocks."""
+    direction = rng.standard_normal(3)
+    covariances = []
+    for _ in range(blocks):
+        a = rng.standard_normal((3, 3))
+        covariances.append(a @ a.T / np.linalg.norm(a @ a.T))
+    return direction / np.linalg.norm(direction), covariances
+
+
+def test_the_distance_is_a_quadratic_form_in_the_rotation():
+    rng = np.random.default_rng(0)
+    pairs = [(_random_moments(rng, k), _random_moments(rng, k)) for k in (3, 1, 3, 0)]  # placements may differ
+    c, g, K = AL._quadratic(pairs)
+    for i, (ref, target) in enumerate(pairs):
+        for r in Rotation.random(5, random_state=i).as_matrix():
+            quadratic = c[i] - 2 * g[i] @ r.ravel() - 2 * r.ravel() @ K[i] @ r.ravel()
+            assert quadratic == pytest.approx(AL._distance(ref, target, r), abs=1e-12)
+
+
+def _nelder_mead(ref, target, starts=3):
+    """The estimator Newton's method replaced: Nelder-Mead on the rotation vector from the best cube rotations."""
+    scores = np.array([AL._distance(ref, target, r) for r in cube_rotations()])
+    best = int(scores.argmin())
+    found, value = cube_rotations()[best], float(scores[best])
+    for i in np.argsort(scores)[:starts].tolist():
+        res = minimize(
+            lambda v: AL._distance(ref, target, Rotation.from_rotvec(v).as_matrix()),
+            Rotation.from_matrix(cube_rotations()[i]).as_rotvec(),
+            method="Nelder-Mead",
+            options={"xatol": 1e-4, "fatol": 1e-9, "maxiter": 2000},
+        )
+        if float(res.fun) < value:
+            found, value = Rotation.from_rotvec(res.x).as_matrix(), float(res.fun)
+    return found, value
+
+
+def test_batched_rotation_estimates_match_nelder_mead():
+    rng = np.random.default_rng(1)
+    pairs = []
+    for i in range(40):  # a reference and the same device turned (plus a little noise in its moments)
+        direction, blocks = _random_moments(rng, 3)
+        turn = Rotation.random(random_state=i).as_matrix().T
+        noisy = [turn @ b @ turn.T + 0.02 * rng.standard_normal((3, 3)) for b in blocks]
+        pairs.append(((direction, blocks), (turn @ direction + 0.02 * rng.standard_normal(3), noisy)))
+    R, d = AL._estimate_rotations(pairs)
+    for (ref, target), r, value in zip(pairs, R, d, strict=True):
+        expected, expected_value = _nelder_mead(ref, target)
+        assert value <= expected_value + 1e-9  # never worse
+        assert rotation_angle(r.T @ expected) < 0.05  # degrees: the same rotation (within Nelder-Mead's tolerance)
+        assert value == pytest.approx(AL._distance(ref, target, r), abs=1e-12)
+        np.testing.assert_allclose(r @ r.T, np.eye(3), atol=1e-12)
+    single, value = AL.estimate_rotation(*_signatures_of_two_devices())
+    assert np.linalg.det(single) == pytest.approx(1.0) and value >= 0
+
+
+def _signatures_of_two_devices():
+    rng = np.random.default_rng(2)
+    a = rng.standard_normal((500, 6)) + np.array([0, 0, 9.8, 0, 0, 0])
+    turn = Rotation.from_rotvec([0.3, -0.2, 1.0]).as_matrix()
+    b = np.hstack([a[:, :3] @ turn.T, a[:, 3:] @ turn.T])
+    return AL._signature_of({"acc": a[:, :3], "gyro": a[:, 3:]}), AL._signature_of({"acc": b[:, :3], "gyro": b[:, 3:]})
+
+
+def test_window_signatures_match_group_by_group(dataset):
+    w = make_windows(dataset, 2.0, 1.0, keep_unlabelled=True)
+    X = w.X.copy()
+    X[3, 0, 5] = np.nan  # a missing sample: left out of its window's sums
+    w = replace(w, X=X)
+    cols = {"acc": [w.channel_names.index(f"wrist_right.acc.{a}") for a in "xyz"]}
+    cols["gyro"] = [w.channel_names.index(f"wrist_right.gyro.{a}") for a in "xyz"]
+    for samples in ("all", "labelled"):
+        got = signatures(w, "subject", placements=["wrist_right"], samples=samples)
+        keys = np.asarray([str(s) for s in w.subjects])
+        for g in sorted(set(keys)):  # the per-group computation the batched one replaced
+            rows = np.flatnonzero(keys == g)
+            if samples == "labelled" and (w.y[rows] != "").any():
+                rows = rows[w.y[rows] != ""]
+            expected = AL._signature_of(
+                {m: w.X[np.ix_(rows, c)].transpose(0, 2, 1).reshape(-1, 3) for m, c in cols.items()}
+            )
+            sig = got[(g, "wrist_right")]
+            assert sig.n == expected.n
+            for m in cols:
+                np.testing.assert_allclose(sig.first[m], expected.first[m], rtol=1e-10)
+            for k in expected.second:
+                np.testing.assert_allclose(sig.second[k], expected.second[k], rtol=1e-10)

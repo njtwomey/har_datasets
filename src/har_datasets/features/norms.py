@@ -6,6 +6,7 @@ from collections.abc import Sequence
 
 import numpy as np
 
+from har_datasets.core.channels import complete_vectors
 from har_datasets.core.types import FloatArray
 from har_datasets.features.base import PerChannelFeatures, WindowFeatures
 
@@ -85,12 +86,7 @@ class SensorNormFeatures(WindowFeatures):
     def _sensors(self) -> dict[str, list[int]]:
         if self.channel_names is None:
             raise ValueError("SensorNormFeatures requires channel_names")
-        groups: dict[str, dict[str, int]] = {}
-        for i, name in enumerate(self.channel_names):
-            sensor, _, axis = name.rpartition(".")
-            if axis in {"x", "y", "z"}:
-                groups.setdefault(sensor, {})[axis] = i
-        return {s: [g[a] for a in "xyz"] for s, g in groups.items() if len(g) == 3}
+        return {v.sensor: v.indices for v in complete_vectors(self.channel_names)}
 
     def _compute(self, X: FloatArray) -> FloatArray:
         out = []

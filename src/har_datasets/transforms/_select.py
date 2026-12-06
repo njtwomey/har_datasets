@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 
 import numpy as np
 
@@ -19,6 +19,35 @@ def channel_indices(ds: HARDataset, modalities: Iterable[str] | None) -> list[in
         return [i for i, c in enumerate(ds.channels) if c.kind != "binary"]
     wanted = {modalities} if isinstance(modalities, str) else set(modalities)
     return [i for i, c in enumerate(ds.channels) if c.modality in wanted]
+
+
+def require_finite(ds: HARDataset, idx: Sequence[int], what: str) -> None:
+    """Refuse non-finite values (NaN or inf) in the channels ``idx`` of any session.
+
+    Transforms that combine samples over time (filters, resampling, normalisation, gravity estimates) would spread one
+    missing value over its neighbours, its whole session or even its subject, so they call this first. Transforms
+    that work sample by sample (clipping, rotating, vector norms) keep a NaN where it is instead.
+
+    Args:
+        ds: The dataset about to be transformed.
+        idx: Channel indices the transform reads.
+        what: The transform's name, for the message.
+
+    Raises:
+        ValueError: Naming the first session and channels with non-finite values, and how to fill them.
+    """
+    if not idx:
+        return
+    every = len(idx) == len(ds.channels)
+    for i, s in enumerate(ds.sessions):
+        if np.isfinite(s.data if every else s.data[:, list(idx)]).all():
+            continue
+        bad = [ds.channels[c].name for c in idx if not np.isfinite(s.data[:, c]).all()]
+        raise ValueError(
+            f"{what}: session {i} (subject {s.subject}) of {ds.name} has NaN or infinite values in {bad[:3]}"
+            f"{' and more' if len(bad) > 3 else ''}. Fill short gaps and split sessions at long ones first, with "
+            "interpolate_missing (the Interpolate step)"
+        )
 
 
 def map_channels(

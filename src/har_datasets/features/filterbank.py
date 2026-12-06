@@ -2,30 +2,98 @@
 
 from __future__ import annotations
 
+import functools
 import itertools
+import warnings
 from collections.abc import Sequence
-from typing import Literal
+from typing import Literal, Self
 
 import numpy as np
+from numpy.typing import ArrayLike
 from scipy.signal import butter, get_window, sosfiltfilt
 
 from har_datasets.core.types import FloatArray
 from har_datasets.features.base import PerChannelFeatures
 
 
-def default_band_edges(fs: float, n_bands: int, lowest: float = 0.3) -> FloatArray:
-    """Log-spaced band edges from ``lowest`` Hz to 90% of Nyquist."""
-    return np.geomspace(lowest, 0.45 * fs, n_bands + 1)
+def resolvable(duration: float) -> float:
+    """The lowest frequency (Hz) a window of ``duration`` seconds measures: two cycles must fit in it."""
+    return 2.0 / duration
+
+
+#: windows up to this many samples are filtered by one matrix product per band (faster); longer ones by sosfiltfilt
+MATRIX_MAX_SAMPLES = 384
+
+
+@functools.lru_cache(maxsize=64)
+def zero_phase_matrix(sos: tuple[tuple[float, ...], ...], length: int) -> FloatArray:
+    """The zero-phase filter ``sosfiltfilt(sos, x, padlen=...)`` of a window of ``length`` samples, as a matrix.
+
+    Forward-backward filtering with odd padding is linear in the window, so it is ``x @ R`` with row ``j`` of ``R`` the
+    filtered unit impulse at ``j``. One matrix product per band then filters every window, several times faster than
+    running the filter on each, and equal to it within rounding (about 1e-13). Cached (read-only) per filter and length.
+
+    Args:
+        sos: Second-order sections (as nested tuples, to be hashable).
+        length: Window length in samples.
+
+    Example:
+        >>> import numpy as np
+        >>> from scipy.signal import butter, sosfiltfilt
+        >>> sos = butter(4, (1.0, 3.0), "band", fs=50, output="sos")
+        >>> x = np.random.default_rng(0).standard_normal(128)
+        >>> R = zero_phase_matrix(tuple(map(tuple, sos)), 128)
+        >>> bool(np.allclose(x @ R, sosfiltfilt(sos, x, padlen=_padlen(len(sos), 128)), atol=1e-12))
+        True
+    """
+    sections = np.asarray(sos, dtype=np.float64)
+    out: FloatArray = sosfiltfilt(sections, np.eye(length), axis=1, padlen=_padlen(len(sections), length))
+    out.flags.writeable = False
+    return out
+
+
+def _padlen(n_sections: int, length: int) -> int:
+    """``sosfiltfilt``'s default padding, shortened to fit a window of ``length`` samples."""
+    return min(3 * (2 * n_sections + 1), length - 1)
+
+
+def default_band_edges(fs: float, n_bands: int, duration: float | None = None, lowest: float = 0.3) -> FloatArray:
+    """Log-spaced band edges from the lowest frequency a window resolves to 90% of Nyquist.
+
+    Args:
+        fs: Sampling rate in Hz.
+        n_bands: Number of bands (edges: one more).
+        duration: Window length in seconds: the lowest edge is at least :func:`resolvable` (``2 / duration`` Hz).
+        lowest: Lowest edge in Hz for long windows.
+
+    Raises:
+        ValueError: If the windows are too short for any band below 90% of Nyquist.
+
+    Example:
+        >>> default_band_edges(50, 5, duration=2.56).round(2).tolist()  # 2.56 s windows: from 0.78 Hz
+        [0.78, 1.53, 3.0, 5.87, 11.49, 22.5]
+    """
+    low = lowest if duration is None else max(lowest, resolvable(duration))
+    high = 0.45 * fs
+    if low >= high:
+        where = "" if duration is None else f" (the lowest that {duration:g} s windows resolve)"
+        raise ValueError(
+            f"No filter bank fits between {low:.3g} Hz{where} and 90% of Nyquist ({high:.3g} Hz at {fs:g} Hz)"
+        )
+    return np.geomspace(low, high, n_bands + 1)
 
 
 class FilterBankFeatures(PerChannelFeatures):
     """Split each channel into frequency bands with zero-phase Butterworth filters and summarise each band.
 
-    The first band is a low-pass below the first edge (posture / gravity), the rest are band-passes.
+    The first band is a low-pass below the first edge (posture / gravity), the rest are band-passes. A window of
+    ``d`` seconds cannot tell apart frequencies below about ``2 / d`` Hz (two cycles must fit in it), so the
+    default edges start there (0.78 Hz for 2.56 s windows), and edges given below it raise a warning: measure low
+    bands on whole sessions instead, with a ``Bandpass`` step and ``into=``.
 
     Args:
-        fs: Sampling rate in Hz.
-        bands: Band edges in Hz; defaults to :func:`default_band_edges`.
+        fs: Sampling rate of the windows in Hz (required; feature specs and evaluations pass the windows' rate).
+        bands: Band edges in Hz; defaults to :func:`default_band_edges` for the window length.
         n_bands: Number of band-pass bands when ``bands`` is None.
         order: Butterworth order.
         statistics: Per-band statistics: ``log_energy``, ``std``, ``mean_abs``, ``max_abs``.
@@ -36,7 +104,8 @@ class FilterBankFeatures(PerChannelFeatures):
 
     def __init__(
         self,
-        fs: float = 50.0,
+        *,
+        fs: float,
         bands: Sequence[float] | None = None,
         n_bands: int = 5,
         order: int = 4,
@@ -50,12 +119,29 @@ class FilterBankFeatures(PerChannelFeatures):
         self.statistics = statistics
         self.channel_names = channel_names
 
+    def fit(self, X: ArrayLike, y: ArrayLike | None = None) -> Self:
+        """Record the input shape; warn if ``bands`` start below what the windows resolve.
+
+        Raises:
+            ValueError: If the windows are too short for the default bands.
+        """
+        super().fit(X, y)
+        edges = self._edges()
+        floor = resolvable(self.n_timesteps_ / self.fs)
+        if self.bands is not None and edges[0] < floor:
+            warnings.warn(
+                f"FilterBankFeatures: band edges below {floor:.3g} Hz are not resolvable in windows of "
+                f"{self.n_timesteps_ / self.fs:g} s (fewer than two cycles fit); measure low bands on whole sessions, "
+                "e.g. with a Bandpass step and into=",
+                UserWarning,
+                stacklevel=2,
+            )
+        return self
+
     def _edges(self) -> FloatArray:
-        return (
-            np.asarray(self.bands, dtype=np.float64)
-            if self.bands is not None
-            else default_band_edges(self.fs, self.n_bands)
-        )
+        if self.bands is not None:
+            return np.asarray(self.bands, dtype=np.float64)
+        return default_band_edges(self.fs, self.n_bands, self.n_timesteps_ / self.fs)
 
     def _filters(self) -> list[tuple[str, np.ndarray]]:
         edges = self._edges()
@@ -68,9 +154,14 @@ class FilterBankFeatures(PerChannelFeatures):
 
     def _per_channel(self, X: FloatArray) -> FloatArray:
         feats = []
+        length = X.shape[2]
         for _, sos in self._filters():
-            padlen = min(3 * (2 * len(sos) + 1), X.shape[2] - 1)
-            y = sosfiltfilt(sos, X, axis=2, padlen=padlen)
+            if length <= MATRIX_MAX_SAMPLES:
+                # one product per window ((channels x T) @ (T x T)), so a window's features do not depend on the
+                # other windows of the batch
+                y = X @ zero_phase_matrix(tuple(map(tuple, sos.tolist())), length)
+            else:
+                y = sosfiltfilt(sos, X, axis=2, padlen=_padlen(len(sos), length))
             feats += [_band_statistic(s, y) for s in self.statistics]
         return np.stack(feats, axis=2)
 
@@ -130,7 +221,7 @@ class CepstralFeatures(PerChannelFeatures):
     For inertial signals a linear frequency scale is usually more appropriate than mel.
 
     Args:
-        fs: Sampling rate in Hz.
+        fs: Sampling rate of the windows in Hz (required; feature specs and evaluations pass the windows' rate).
         n_filters: Number of triangular filters.
         n_coefficients: Number of DCT coefficients kept (including c0).
         scale: ``"linear"`` or ``"mel"`` spacing of the filters.
@@ -140,7 +231,8 @@ class CepstralFeatures(PerChannelFeatures):
 
     def __init__(
         self,
-        fs: float = 50.0,
+        *,
+        fs: float,
         n_filters: int = 16,
         n_coefficients: int = 8,
         scale: Literal["linear", "mel"] = "linear",

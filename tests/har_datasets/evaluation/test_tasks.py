@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import numpy as np
 import pytest
 from sklearn.ensemble import RandomForestClassifier
 
@@ -22,3 +23,18 @@ def test_fit_evaluate_tasks_evaluates_every_task_on_the_same_folds(multitask):
     assert list(only) == ["location"]
     with pytest.raises(KeyError, match="No tasks"):
         hd.fit_evaluate_tasks(w, model, tasks=["room"])
+
+
+def test_a_precomputed_matrix_is_cut_to_each_task(multitask):
+    from har_datasets.features.compute import compute_features
+
+    w = multitask.window(2.0, 1.0, keep_unlabelled=True)
+    F, _ = compute_features(w, "statistical")
+    model = RandomForestClassifier(n_estimators=10, random_state=0)
+    from_matrix = hd.fit_evaluate_tasks(w, model, features=F, strategy="kfold-2")
+    from_preset = hd.fit_evaluate_tasks(w, model, features="statistical", strategy="kfold-2")
+    for task in ["activity", "location"]:
+        assert from_matrix[task].report.pooled.overall.n_samples == len(w.task(task))
+        np.testing.assert_array_equal(from_matrix[task].predictions["y_pred"], from_preset[task].predictions["y_pred"])
+    with pytest.raises(ValueError, match="rows"):
+        hd.fit_evaluate_tasks(w, model, features=F[1:], strategy="kfold-2")
