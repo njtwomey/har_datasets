@@ -95,3 +95,20 @@ jobs:
           "$RUNNER_TEMP/smoke/bin/python" -c "import har_datasets as hd; print(hd.__version__)"
           "$RUNNER_TEMP/smoke/bin/har" --help
           "$RUNNER_TEMP/smoke/bin/python" -m pytest tests -m "not slow" -p no:cacheprovider -q
+
+  # One status for branch protection ("check" is required on main): it passes only when every job above passed.
+  check:
+    name: check
+    if: always()
+    needs: [checks, tests, lowest, wheel]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every job passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "results: $RESULTS"
+          for result in $RESULTS; do
+            if [ "$result" != "success" ]; then exit 1; fi
+          done
