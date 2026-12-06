@@ -51,3 +51,26 @@ def test_folds_are_data(dataset, windows, tmp_path):
     assert [i for i, _ in indexed] == [1, 2, 3]
     with pytest.raises(KeyError):
         splits.Folds.make(windows, "predefined-nope")
+
+
+def test_folds_test_each_subject_once(windows):
+    with pytest.raises(ValueError, match="tested in folds 0 and 1"):
+        splits.Folds(strategy="mine", test=[["0", "1"], ["1", "2"]])
+    with pytest.raises(ValueError, match="twice in fold 0"):
+        splits.Folds(strategy="mine", test=[["0", "0"]])
+    with pytest.raises(ValueError, match="no test subjects"):
+        splits.Folds(strategy="mine", test=[["0"], []])
+    partial = splits.Folds(strategy="mine", test=[["0"], ["1"]])
+    assert partial.untested(windows) == ["2", "3"]
+    assert splits.Folds.make(windows, "loso").untested(windows) == []
+
+
+def test_fit_evaluate_warns_about_subjects_never_tested(windows):
+    from sklearn.dummy import DummyClassifier
+
+    import har_datasets as hd
+
+    partial = splits.Folds(strategy="mine", test=[["0"], ["1"]])
+    with pytest.warns(UserWarning, match=r"2 subject\(s\) .* in no fold's test set"):
+        ev = hd.fit_evaluate(windows, DummyClassifier(), features="statistical", strategy=partial)
+    assert ev.report.pooled.overall.n_samples == int(np.isin(windows.subjects, ["0", "1"]).sum())

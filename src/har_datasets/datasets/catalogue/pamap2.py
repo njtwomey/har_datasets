@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from itertools import pairwise
 from pathlib import Path
 
 import numpy as np
@@ -11,6 +10,7 @@ import pandas as pd
 
 from har_datasets.core.info import ChannelSpec, DatasetInfo, RemoteFile, imu
 from har_datasets.datasets.base import DatasetBuilder, RawSession
+from har_datasets.datasets.catalogue._signal import fill_gaps, segments
 from har_datasets.datasets.registry import register
 
 FS = 100.0
@@ -101,41 +101,11 @@ INFO = DatasetInfo(
 )
 
 
-def _runs(mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Start (inclusive) and end (exclusive) indices of the True runs in ``mask``."""
-    d = np.diff(np.concatenate(([0], mask.astype(np.int8), [0])))
-    return np.flatnonzero(d == 1), np.flatnonzero(d == -1)
-
-
-def _fill(x: np.ndarray) -> np.ndarray:
-    """Linearly interpolate NaNs (edges held at the nearest valid value)."""
-    bad = np.isnan(x)
-    if bad.any():
-        idx = np.arange(len(x))
-        x = x.copy()
-        x[bad] = np.interp(idx[bad], idx[~bad], x[~bad])
-    return x
-
-
 def _segments(t: np.ndarray, imu_data: np.ndarray) -> list[tuple[int, int]]:
-    """Contiguous [start, stop) ranges without timestamp jumps or IMU NaN runs longer than 1 s."""
-    n = len(t)
-    keep = np.ones(n, dtype=bool)
-    for col in imu_data.T:
-        for s, e in zip(*_runs(np.isnan(col)), strict=True):
-            if e - s > _MAX_GAP:
-                keep[s:e] = False
-    breaks = np.zeros(n, dtype=bool)
+    """Contiguous [start, stop) ranges without timestamp jumps or IMU NaN runs longer than 1 s, NaN edges trimmed."""
+    breaks = np.zeros(len(t), dtype=bool)
     breaks[1:] = np.abs(np.diff(t) - 1.0 / FS) > 0.5 / FS
-    segs = []
-    for s, e in zip(*_runs(keep), strict=True):
-        cuts = [s, *(np.flatnonzero(breaks[s + 1 : e]) + s + 1).tolist(), e]
-        for a, b in pairwise(cuts):
-            # trim rows at the edges where any IMU channel is missing
-            ok = np.flatnonzero(~np.isnan(imu_data[a:b]).any(axis=1))
-            if len(ok):
-                segs.append((a + int(ok[0]), a + int(ok[-1]) + 1))
-    return segs
+    return segments(np.isnan(imu_data), breaks, max_run=_MAX_GAP)
 
 
 @register
@@ -151,7 +121,9 @@ class PAMAP2(DatasetBuilder):
         for f in files:
             protocol = "optional" if f.parent.name.lower() == "optional" else "protocol"
             subject = f.stem.removeprefix("subject")
-            df = pd.read_csv(f, sep=" ", header=None, engine="c", usecols=[0, 1, _HR_COL, *imu_cols])
+            usecols = [0, 1, _HR_COL, *imu_cols]
+            df = pd.read_csv(f, sep=" ", header=None, engine="pyarrow", usecols=usecols)
+            df.columns = usecols  # the pyarrow engine numbers the columns 0, 1, ... in the order of usecols
             t = df[0].to_numpy(np.float64)
             labels = df[1].to_numpy(np.int64)
             hr = df[_HR_COL].to_numpy(np.float64)
@@ -161,10 +133,11 @@ class PAMAP2(DatasetBuilder):
                 seg_hr = hr[s:e]
                 if np.isnan(seg_hr).all():
                     continue
-                cols = [_fill(c) for c in imu_data[s:e].T] + [_fill(seg_hr)]
+                # IMU gaps are interior (the edges are trimmed); heart rate is held at the session edges
                 yield RawSession(
                     subject=subject,
-                    data=np.column_stack(cols),
+                    data=fill_gaps(np.column_stack([imu_data[s:e], seg_hr])),
                     labels=labels[s:e],
                     meta={"protocol": protocol, "part": str(part)},
+                    t=t[s:e],
                 )

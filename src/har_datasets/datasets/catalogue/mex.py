@@ -11,6 +11,7 @@ import pandas as pd
 from har_datasets.core.info import DatasetInfo, RemoteFile, imu
 from har_datasets.core.vocabulary import GRAVITY
 from har_datasets.datasets.base import DatasetBuilder, RawSession
+from har_datasets.datasets.catalogue._signal import interp_columns, runs
 from har_datasets.datasets.registry import register
 from har_datasets.logging import logger
 
@@ -93,12 +94,6 @@ def _read(path: Path) -> tuple[np.ndarray, np.ndarray]:
     return t, xyz[idx]
 
 
-def _runs(mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Start (inclusive) and end (exclusive) indices of the True runs in ``mask``."""
-    d = np.diff(np.concatenate(([0], mask.astype(np.int8), [0])))
-    return np.flatnonzero(d == 1), np.flatnonzero(d == -1)
-
-
 def _in_gap(grid: np.ndarray, t: np.ndarray) -> np.ndarray:
     """Which grid times fall strictly inside a gap longer than 1 s between consecutive samples of ``t``."""
     bad = np.zeros(len(grid), dtype=bool)
@@ -132,9 +127,9 @@ class MEx(DatasetBuilder):
             bad = np.zeros(len(grid), dtype=bool)
             for t, _ in streams:
                 bad |= _in_gap(grid, t)
-            data = np.column_stack([np.interp(grid, t, xyz[:, k]) * GRAVITY for t, xyz in streams for k in range(3)])
+            data = np.column_stack([interp_columns(grid, t, xyz) * GRAVITY for t, xyz in streams])
             label = str(int(exercise))
-            for k, (s, e) in enumerate(zip(*_runs(~bad), strict=True)):
+            for k, (s, e) in enumerate(zip(*runs(~bad), strict=True)):
                 yield RawSession(
                     subject=subject,
                     data=data[s:e],

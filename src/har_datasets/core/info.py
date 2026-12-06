@@ -6,7 +6,8 @@ from collections.abc import Iterable
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from har_datasets.core.vocabulary import ACTIVITIES, ModalityKind, get_modality, parse_placement
+from har_datasets.core.activities import ACTIVITIES
+from har_datasets.core.vocabulary import ModalityKind, get_modality, parse_placement
 
 
 class RemoteFile(BaseModel):
@@ -17,6 +18,9 @@ class RemoteFile(BaseModel):
     url: str
     filename: str
     sha256: str | None = None
+    mirrors: tuple[str, ...] = Field(
+        default=(), description="Further URLs tried in order when url fails; the file must still match sha256"
+    )
 
 
 class ChannelSpec(BaseModel):

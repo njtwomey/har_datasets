@@ -7,7 +7,7 @@ from matplotlib.axes import Axes
 from matplotlib.lines import Line2D
 from scipy import stats
 
-from har_datasets.evaluation.compare import Comparison
+from har_datasets.evaluation.comparison import Comparison
 from har_datasets.viz.style import (
     AXIS,
     BETTER,

@@ -19,6 +19,7 @@ from numpy.typing import ArrayLike
 from scipy.signal import butter, sosfiltfilt
 from scipy.spatial.transform import Rotation
 
+from har_datasets.core.channels import VECTOR_AXES, complete_vectors, find_vectors
 from har_datasets.core.dataset import HARDataset
 from har_datasets.core.info import ChannelSpec
 from har_datasets.core.types import FloatArray
@@ -26,8 +27,6 @@ from har_datasets.core.windows import Windows
 
 #: modalities measured in the device's own frame; modalities derived from them (``acc_body``, ``acc_lp``) turn too
 FRAME_MODALITIES = ("acc", "gyro", "mag")
-#: axis names that make a vector: the signal and its time derivative (``AddJerk``)
-VECTOR_AXES: tuple[tuple[str, ...], ...] = (("x", "y", "z"), ("dx", "dy", "dz"))
 
 #: what a rotation is estimated and applied per: each session, each subject, or the whole dataset
 type By = Literal["session", "subject", "dataset"]
@@ -59,21 +58,39 @@ def cube_rotations() -> FloatArray:
     return _CUBE.copy()
 
 
-def as_rotation(matrix: ArrayLike) -> FloatArray:
-    """``matrix`` as a checked 3 x 3 rotation.
+def as_rotation(matrix: ArrayLike, *, atol: float = 1e-3) -> FloatArray:
+    """``matrix`` as a checked 3 x 3 rotation: the exact rotation nearest to it.
+
+    A rotation copied at printed precision (four decimals, say, from :meth:`Alignment.table` or a paper) is not
+    quite orthonormal. Within ``atol`` it is accepted and replaced by the nearest rotation (in the Frobenius norm,
+    from its singular value decomposition), so what is stored and applied is exactly a rotation.
+
+    Args:
+        matrix: A 3 x 3 matrix.
+        atol: Largest entry of ``R Rᵀ - I`` accepted.
+
+    Returns:
+        The nearest rotation, as float64.
 
     Raises:
-        ValueError: If it is not orthonormal, or is a mirror (determinant -1).
+        ValueError: If it is not 3 x 3, not orthonormal within ``atol``, or is a mirror (determinant -1).
+
+    Example:
+        >>> r = as_rotation([[0.7071, -0.7071, 0], [0.7071, 0.7071, 0], [0, 0, 1]])  # 45 degrees, 4 decimals
+        >>> bool(np.allclose(r @ r.T, np.eye(3), atol=1e-12)), round(rotation_angle(r), 6)
+        (True, 45.0)
     """
     r = np.asarray(matrix, dtype=np.float64)
-    if r.shape != (3, 3) or not np.allclose(r @ r.T, np.eye(3), atol=1e-6):
+    if r.shape != (3, 3) or not np.isfinite(r).all() or not np.allclose(r @ r.T, np.eye(3), atol=atol):
         raise ValueError(f"A rotation is a 3 x 3 orthonormal matrix, got {np.asarray(matrix).tolist()}")
     if np.linalg.det(r) < 0:
         raise ValueError(
             "This matrix is a mirror (determinant -1), not a rotation. No way of wearing a device mirrors it, and "
             "a mirrored gyroscope would disagree with the accelerometer and magnetometer about which way it turns"
         )
-    return r
+    u, _, vt = np.linalg.svd(r)
+    nearest: FloatArray = u @ vt
+    return nearest
 
 
 def rotation_angle(rotation: ArrayLike) -> float:
@@ -97,19 +114,14 @@ def device_vectors(
         ValueError: If such a modality has only some of its axes: it could not be rotated.
     """
     wanted = None if placements is None else set(placements)
-    groups: dict[tuple[str, str, tuple[str, ...]], dict[str, int]] = {}
-    for i, c in enumerate(channels):
-        if (wanted is not None and c.placement not in wanted) or not in_device_frame(c.modality):
-            continue
-        for axes in VECTOR_AXES:
-            if c.axis in axes:
-                groups.setdefault((c.placement, c.modality, axes), {})[c.axis] = i
     out: dict[str, list[tuple[int, int, int]]] = {}
-    for (placement, modality, axes), idx in groups.items():
-        if len(idx) != 3:
-            missing = [a for a in axes if a not in idx]
-            raise ValueError(f"Cannot rotate {placement}.{modality}: axes {missing} are missing (keep all three)")
-        out.setdefault(placement, []).append((idx[axes[0]], idx[axes[1]], idx[axes[2]]))
+    for v in find_vectors((c.name for c in channels), VECTOR_AXES):
+        if (wanted is not None and v.placement not in wanted) or not in_device_frame(v.modality):
+            continue
+        if not v.complete:
+            raise ValueError(f"Cannot rotate {v.sensor}: axes {v.missing} are missing (keep all three)")
+        x, y, z = v.indices
+        out.setdefault(v.placement, []).append((x, y, z))
     return out
 
 
@@ -204,7 +216,7 @@ def rotate(
             has only some of its axes.
 
     Example:
-        >>> turned = rotate(ds, cube_rotations()[5], placements=["wrist"])  # doctest: +SKIP
+        >>> turned = rotate(ds, cube_rotations()[5], placements=["wrist"])
     """
     if isinstance(rotation, Mapping):
         per_placement = {str(p): as_rotation(r) for p, r in rotation.items()}
@@ -225,12 +237,8 @@ def _modality_columns(
     channels: Sequence[ChannelSpec], placement: str, modalities: Sequence[str]
 ) -> dict[str, list[int]]:
     """The x/y/z channel indices of each of ``modalities`` that ``placement`` has."""
-    names = {c.name: i for i, c in enumerate(channels)}
-    out: dict[str, list[int]] = {}
-    for m in modalities:
-        idx = [names.get(f"{placement}.{m}.{a}") for a in "xyz"]
-        if all(i is not None for i in idx):
-            out[m] = [i for i in idx if i is not None]
+    found = {v.sensor: v.indices for v in complete_vectors(c.name for c in channels)}
+    out = {m: found[f"{placement}.{m}"] for m in modalities if f"{placement}.{m}" in found}
     if not out:
         raise ValueError(f"{placement} has none of {list(modalities)} as x/y/z: nothing to estimate orientation from")
     return out

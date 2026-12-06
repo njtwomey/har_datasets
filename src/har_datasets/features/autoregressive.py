@@ -127,7 +127,8 @@ class AutocorrelationFeatures(PerChannelFeatures):
     (e.g. step frequency) rather than smoothness.
 
     Args:
-        fs: Sampling rate in Hz (lags in seconds are converted to samples).
+        fs: Sampling rate of the windows in Hz (required; feature specs and evaluations pass the windows' rate).
+            Lags in seconds are converted to samples with it.
         lags: Lags in seconds at which the autocorrelation is reported.
         min_period: Shortest period (s) considered for the peak.
         max_period: Longest period (s) considered for the peak; capped at half the window.
@@ -136,7 +137,8 @@ class AutocorrelationFeatures(PerChannelFeatures):
 
     def __init__(
         self,
-        fs: float = 1.0,
+        *,
+        fs: float,
         lags: Sequence[float] = (0.1, 0.25, 0.5, 1.0),
         min_period: float = 0.2,
         max_period: float = 2.5,

@@ -10,35 +10,46 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    SerializationInfo,
     SerializerFunctionWrapHandler,
     field_validator,
     model_serializer,
     model_validator,
 )
 
-from har_datasets.core.cache import Cache, derive
+from har_datasets.core.cache import Cache
 from har_datasets.core.dataset import HARDataset
+from har_datasets.core.fingerprint import derive, fingerprinting, json_floats
 from har_datasets.core.windows import Windows
 from har_datasets.flows.steps import AnyStep, Resample, Select
 from har_datasets.logging import logger
-from har_datasets.transforms.windowing import Align, Scale, make_multiscale_windows, make_windows
+from har_datasets.transforms.windowing import Anchor, Scale, make_multiscale_windows, make_windows
 
 
 class Window(BaseModel):
-    """Windowing parameters (see :func:`~har_datasets.transforms.windowing.make_windows`)."""
+    """Windowing parameters (see :func:`~har_datasets.transforms.windowing.make_windows`).
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    The stride defaults to 1.28 s whatever the size (half of the default 2.56 s windows), so ``Window(size=10)``
+    overlaps its windows by 87%: pass ``step`` too, or ``step=None`` for windows that do not overlap.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid", ser_json_inf_nan="strings")
 
     size: float = Field(2.56, gt=0, description="Window length in seconds")
-    step: float | None = Field(1.28, gt=0, description="Stride in seconds (default: no overlap)")
+    step: float | None = Field(
+        1.28, gt=0, description="Stride in seconds (default 1.28 s, whatever the size; None: the size, so no overlap)"
+    )
     label: Literal["mode", "center"] = "mode"
     min_purity: float = Field(0.0, ge=0, le=1)
     keep_unlabelled: bool = Field(False, description='Keep unlabelled windows (label ""), e.g. for pre-training')
 
     @model_serializer(mode="wrap")
-    def _compact(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        """Leave ``keep_unlabelled`` out unless set, so fingerprints from before it existed stay valid."""
-        return _drop_default(handler(self), "keep_unlabelled", self.keep_unlabelled)
+    def _compact(self, handler: SerializerFunctionWrapHandler, info: SerializationInfo) -> dict[str, Any]:
+        """Leave ``keep_unlabelled`` out unless set; for a cache key, ``step=None`` is written as ``size``."""
+        data = _drop_default(handler(self), "keep_unlabelled", self.keep_unlabelled)
+        if fingerprinting(info) and data.get("step") is None:
+            data["step"] = data["size"]  # the same windows
+        return json_floats(data) if info.mode_is_json() else data
 
     def __call__(self, ds: HARDataset) -> Windows:
         """Window the dataset; the windows' fingerprint derives from the dataset's."""
@@ -51,9 +62,9 @@ class Window(BaseModel):
 class Ticker(BaseModel):
     """Multi-scale windowing: windows of several lengths anchored to a common clock.
 
-    A tick fires every ``every`` seconds; at each tick one window per scale is cut (by default ending at the
-    tick, so a ``[1, 5, 20]`` ticker sees the last 1, 5 and 20 seconds). The result has one row per tick: ``X``
-    is the label scale and ``views`` the others (see
+    A tick fires every ``every`` seconds; at each tick one window per scale is cut, placed by ``anchor`` (by
+    default ending at the tick, so a ``[1, 5, 20]`` ticker sees the last 1, 5 and 20 seconds). The result has one
+    row per tick: ``X`` is the label scale and ``views`` the others (see
     :func:`~har_datasets.transforms.windowing.make_multiscale_windows`)::
 
         Flow(steps=[...], window=Ticker(every=1.0, scales=[1, 5, Scale(size=20, fs=10)]))
@@ -61,11 +72,13 @@ class Ticker(BaseModel):
     Numbers in ``scales`` are shorthand for ``Scale(size=...)``.
     """
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", ser_json_inf_nan="strings")
 
     every: float = Field(gt=0, description="Tick period in seconds")
     scales: list[Scale] = Field(min_length=1, description="Window lengths (seconds) or Scale objects")
-    align: Align = "end"
+    anchor: Anchor = Field(
+        "end", description="Where windows sit relative to their tick: 'end' (only the past: causal), 'center', 'start'"
+    )
     label: Literal["mode", "anchor"] = "mode"
     label_scale: str | None = Field(None, description="Scale whose window labels the tick (default: shortest)")
     min_purity: float = Field(0.0, ge=0, le=1)
@@ -73,9 +86,10 @@ class Ticker(BaseModel):
     keep_unlabelled: bool = Field(False, description='Keep unlabelled ticks (label ""), e.g. for pre-training')
 
     @model_serializer(mode="wrap")
-    def _compact(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+    def _compact(self, handler: SerializerFunctionWrapHandler, info: SerializationInfo) -> dict[str, Any]:
         """Leave ``keep_unlabelled`` out unless set, so fingerprints from before it existed stay valid."""
-        return _drop_default(handler(self), "keep_unlabelled", self.keep_unlabelled)
+        data = _drop_default(handler(self), "keep_unlabelled", self.keep_unlabelled)
+        return json_floats(data) if info.mode_is_json() else data
 
     @field_validator("scales", mode="before")
     @classmethod
@@ -98,7 +112,7 @@ class Ticker(BaseModel):
     def __call__(self, ds: HARDataset) -> Windows:
         """Cut the multi-scale windows; their fingerprint derives from the dataset's."""
         windows = make_multiscale_windows(
-            ds, self.every, self.scales, align=self.align, label=self.label, label_scale=self.label_scale,
+            ds, self.every, self.scales, anchor=self.anchor, label=self.label, label_scale=self.label_scale,
             min_purity=self.min_purity, pad=self.pad, keep_unlabelled=self.keep_unlabelled,
         )  # fmt: skip
         return windows.with_fingerprint(derive(ds.fingerprint, self) if ds.fingerprint else None)
@@ -120,7 +134,7 @@ class Flow(BaseModel):
     ``description`` is documentation only: it is not part of any cache key.
     """
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", ser_json_inf_nan="strings")
 
     description: str = ""
     steps: list[AnyStep] = Field(default_factory=_default_steps)

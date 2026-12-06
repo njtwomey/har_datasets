@@ -13,10 +13,11 @@ import pandas as pd
 
 from har_datasets.core.info import DatasetInfo, RemoteFile, imu
 from har_datasets.datasets.base import DatasetBuilder, RawSession
+from har_datasets.datasets.catalogue._signal import interp_columns
 from har_datasets.datasets.registry import register
 from har_datasets.logging import logger
 
-FloatArray = npt.NDArray[np.float64]
+type FloatArray = npt.NDArray[np.float64]
 
 FS = 100.0
 _RESET = 1.0  # a timestamp going back by more than this (s) is a clock reset
@@ -162,10 +163,6 @@ def _runs(t: FloatArray, x: FloatArray) -> list[tuple[FloatArray, FloatArray]]:
     return out
 
 
-def _resample(t: FloatArray, x: FloatArray, grid: FloatArray) -> FloatArray:
-    return np.column_stack([np.interp(grid, t, col) for col in x.T])
-
-
 def _sessions(path: Path) -> Iterator[tuple[FloatArray, int]]:
     """Uniform 100 Hz acc+gyro segments of one recording, with their part index."""
     raw = pd.read_csv(path, header=None, dtype=np.float64, engine="c").to_numpy()
@@ -192,7 +189,7 @@ def _sessions(path: Path) -> Iterator[tuple[FloatArray, int]]:
             if hi - lo < _MIN_LEN:
                 continue
             grid = lo + np.arange(math.floor((hi - lo) * FS + 1e-9) + 1) / FS
-            yield np.concatenate([_resample(t1, x1, grid), _resample(t2, x2, grid)], axis=1), part
+            yield np.concatenate([interp_columns(grid, t1, x1), interp_columns(grid, t2, x2)], axis=1), part
             part += 1
 
 

@@ -13,7 +13,19 @@ plots, and identity never rests on colour alone.
   :func:`plot_comparison`, :func:`plot_class_delta`, :func:`plot_timeline` (predictions over time)
 * statistics (from :func:`har_datasets.compare`): :func:`plot_paired`, :func:`plot_differences`,
   :func:`plot_critical_difference`
+
+Without ``ax``, every function opens a new pyplot figure. Notebooks show and close them for you; in a script,
+close each figure once it is saved (``plt.close(ax.figure)``, or ``plt.close("all")``), or matplotlib keeps them
+all in memory and warns once more than 20 are open.
 """
+
+try:
+    import matplotlib  # noqa: F401
+except ImportError as exc:  # pragma: no cover - tested by hiding matplotlib
+    raise ImportError(
+        "har_datasets.viz needs matplotlib, which comes with the `viz` extra: "
+        "pip install 'har-datasets[viz]', or uv sync --extra viz in a checkout"
+    ) from exc
 
 from har_datasets.viz.comparison import plot_critical_difference, plot_differences, plot_paired
 from har_datasets.viz.evaluation import (

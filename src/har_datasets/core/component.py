@@ -22,6 +22,10 @@ While building, context values (``fs``, ``channel_names``, ``random_state``) are
 accepts them and was not given them explicitly, so feature extractors pick up the windows' sampling rate and
 estimators the experiment's seed.
 
+Non-finite numbers are written as the strings ``"NaN"``, ``"Infinity"`` and ``"-Infinity"`` (JSON has no such
+numbers) and turned back into floats when the component is built, so ``SimpleImputer()`` (whose
+``missing_values`` is NaN) survives a trip through JSON.
+
 Configs can import arbitrary code: treat them like code.
 """
 
@@ -29,11 +33,14 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import math
 from collections.abc import Callable, Mapping, Sequence
 from typing import Self
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
+
+from har_datasets.core.fingerprint import NON_FINITE, json_floats, non_finite_as_string
 
 type Target = Callable[..., object]
 #: values that can be injected while building (``fs``, ``channel_names``, ``random_state``, ...)
@@ -97,6 +104,8 @@ def _resolve(value: JsonValue, context: Mapping[str, ContextValue]) -> object:
         return [_resolve(v, context) for v in value]
     if isinstance(value, dict):
         return {k: _resolve(v, context) for k, v in value.items()}
+    if isinstance(value, str) and value in NON_FINITE:
+        return NON_FINITE[value]
     return value
 
 
@@ -106,11 +115,12 @@ def to_json_value(value: object) -> JsonValue:
         return value.model_dump(mode="json", exclude_defaults=True)
     if (hasattr(value, "get_params") or hasattr(value, "get_n_splits")) and not isinstance(value, type):
         return Component.from_object(value).model_dump(mode="json", exclude_defaults=True)
-    if value is None or isinstance(value, bool | int | float | str):
-        return value
     if isinstance(value, np.generic):
-        item: JsonValue = value.item()
-        return item
+        value = value.item()
+    if isinstance(value, float):
+        return non_finite_as_string(value)
+    if value is None or isinstance(value, bool | int | str):
+        return value
     if isinstance(value, list | tuple):
         return [to_json_value(v) for v in value]
     if isinstance(value, dict):
@@ -119,6 +129,9 @@ def to_json_value(value: object) -> JsonValue:
 
 
 def _same(a: object, b: object) -> bool:
+    """Whether a parameter holds its default (NaN counts as equal to NaN)."""
+    if isinstance(a, float) and isinstance(b, float) and math.isnan(a) and math.isnan(b):
+        return True
     try:
         return bool(a == b) and type(a) is type(b)
     except (TypeError, ValueError):
@@ -134,11 +147,19 @@ class Component(BaseModel):
         name: Optional label used in reports (defaults to the target's class name).
     """
 
-    model_config = ConfigDict(frozen=True, extra="forbid", validate_by_name=True, serialize_by_alias=True)
+    model_config = ConfigDict(
+        frozen=True, extra="forbid", validate_by_name=True, serialize_by_alias=True, ser_json_inf_nan="strings"
+    )
 
     target: str = Field(alias="class")
     params: dict[str, JsonValue] = Field(default_factory=dict)
     name: str | None = None
+
+    @field_validator("params")
+    @classmethod
+    def _finite_json(cls, value: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        """Write non-finite floats as strings, so equal components compare and hash equal, before and after JSON."""
+        return json_floats(value)
 
     @property
     def label(self) -> str:

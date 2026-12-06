@@ -1,6 +1,6 @@
 [project]
 name = "har-datasets"
-version = "0.2.0.dev0"
+version = "0.2.0"
 description = "Standardised wearable human activity recognition (HAR) datasets, preprocessing and benchmarks."
 readme = "README.md"
 license = "MIT"
@@ -9,16 +9,21 @@ authors = [{ name = "Niall Twomey" }]
 requires-python = ">=3.12"
 classifiers = [
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Intended Audience :: Science/Research",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
 ]
 dependencies = [
     "numpy>=1.26",
     "pandas>=2.2",
     "pyarrow>=15",
-    "scipy>=1.12",
-    "scikit-learn>=1.5",
-    "pydantic>=2.6",
+    "scipy>=1.15",  # older exact Wilcoxon p-values differ (see tests/har_datasets/evaluation/test_comparison.py)
+    "scikit-learn>=1.6",
+    "threadpoolctl>=3.1",  # feature batches run in threads with BLAS limited to one each
+    "pydantic>=2.11",
     "pooch>=1.8",
     "tqdm>=4.66",
     "loguru>=0.8.0",
@@ -41,6 +46,8 @@ har = "har_datasets.cli:app"
 
 [project.urls]
 Repository = "https://github.com/njtwomey/har_datasets"
+Changelog = "https://github.com/njtwomey/har_datasets/blob/main/CHANGELOG.md"
+Issues = "https://github.com/njtwomey/har_datasets/issues"
 
 [dependency-groups]
 dev = [
@@ -56,14 +63,28 @@ notebooks = [
     "nbconvert>=7.17.2",
     "pingouin>=0.7.0",
 ]
+docs = [
+    "mkdocs>=1.6,<2",
+    "mkdocs-material>=9.5",
+    "mkdocstrings[python]>=0.27",
+    "mkdocs-gen-files>=0.5",
+    "mkdocs-literate-nav>=0.6",
+]
+
+# Linux gets the CPU build of PyTorch (CI never trains on a GPU; the default build pulls about 3 GB of CUDA)
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build]
-# benchmark/ and demo/ live in src/ and are importable in the dev environment, but only
-# har_datasets is shipped in the wheel.
 dev-mode-dirs = ["src"]
 
 [tool.hatch.build.targets.wheel]
@@ -72,7 +93,7 @@ packages = ["src/har_datasets"]
 [tool.ruff]
 line-length = 120
 target-version = "py312"
-src = ["src", "tests", "scripts"]
+src = ["src", "tests", "scripts", "examples"]
 
 [tool.ruff.lint]
 select = [
@@ -95,7 +116,8 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["D", "ANN", "PLR", "N802", "RUF059"]
 "scripts/**" = ["D100", "T201"]
-"src/demo/**" = ["T201"]
+"examples/**" = ["T201"]
+"docs/**" = ["T201"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
@@ -106,14 +128,14 @@ docstring-code-format = true
 [tool.mypy]
 python_version = "3.12"
 strict = true
-files = ["src", "scripts"]
+files = ["src", "scripts", "examples", "docs/api"]
 mypy_path = "src"
 explicit_package_bases = true
 plugins = ["pydantic.mypy"]
 warn_unreachable = true
 
 [[tool.mypy.overrides]]
-module = ["sklearn.*", "scipy.*", "pooch.*", "joblib.*", "pyarrow.*", "pywt.*", "PyEMD.*"]
+module = ["sklearn.*", "scipy.*", "pooch.*", "joblib.*", "pyarrow.*", "pywt.*", "PyEMD.*", "mkdocs_gen_files.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
@@ -121,6 +143,7 @@ testpaths = ["tests", "src/har_datasets"]
 addopts = "-ra --doctest-modules --import-mode=importlib"
 markers = [
     "network: downloads real datasets (run with make test-network)",
+    "local_data: uses datasets already prepared locally; skipped otherwise",
     "slow: deep-learning training tests (deselect with -m 'not slow')",
     "notebooks: runs every tutorial notebook (run with make test-notebooks)",
 ]

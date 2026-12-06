@@ -8,11 +8,11 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.signal import butter, sosfiltfilt
 
 from har_datasets.core.info import DatasetInfo, RemoteFile, imu
 from har_datasets.core.vocabulary import GRAVITY
 from har_datasets.datasets.base import DatasetBuilder, RawSession
+from har_datasets.datasets.catalogue._signal import resample
 from har_datasets.datasets.registry import register
 from har_datasets.logging import logger
 
@@ -150,22 +150,16 @@ def _read(path: Path, equivital: bool) -> tuple[np.ndarray, np.ndarray, np.ndarr
     df = pd.read_csv(
         path,
         usecols=["time", "x", "y", "z", label_col],
-        dtype={"time": np.int64, "x": np.float64, "y": np.float64, "z": np.float64, label_col: str},
+        # labels keep their inferred (text) type: asking for str turns missing labels into "None" under pandas 2
+        dtype={"time": np.int64, "x": np.float64, "y": np.float64, "z": np.float64},
+        engine="pyarrow",
     )
     if equivital:  # the accelerometer columns are only filled at 25.6 Hz within the 256 Hz file
         df = df[df[["x", "y", "z"]].notna().all(axis=1)]
     t = df["time"].to_numpy(np.int64)
     acc = df[["x", "y", "z"]].to_numpy(np.float64) * (GRAVITY / 1000.0 if equivital else GRAVITY)
-    labels = df[label_col].fillna("NA").to_numpy(str)
+    labels = df[label_col].astype(object).where(df[label_col].notna(), "NA").to_numpy(str)
     return t, acc, labels
-
-
-def _resample(t: np.ndarray, acc: np.ndarray, grid: np.ndarray, native_fs: float) -> np.ndarray:
-    """Anti-alias (when downsampling) and linearly interpolate ``acc`` sampled at ``t`` onto ``grid``."""
-    if native_fs > 1.5 * FS:
-        sos = butter(4, 0.4 * FS, fs=native_fs, output="sos")
-        acc = sosfiltfilt(sos, acc, axis=0)
-    return np.column_stack([np.interp(grid, t, col) for col in acc.T])
 
 
 def _subject_meta(root: Path) -> dict[str, dict[str, str]]:
@@ -214,7 +208,7 @@ class GOTOV(DatasetBuilder):
             grid = start + np.arange(int((stop - start) * FS / 1000.0) + 1) * (1000.0 / FS)
             data = np.column_stack(
                 [
-                    _resample(t, acc, grid, _EQUIVITAL_FS if suffix == "equivital" else _GENEACTIV_FS)
+                    resample(t, acc, grid, FS, _EQUIVITAL_FS if suffix == "equivital" else _GENEACTIV_FS)
                     for (suffix, _), (t, acc, _) in zip(_DEVICES, devices, strict=True)
                 ]
             )

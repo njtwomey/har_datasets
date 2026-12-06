@@ -14,6 +14,19 @@ scikit-learn feature extraction, PyTorch Lightning models and subject-wise bench
 
 ## Install
 
+Each release is a tag `vX.Y.Z` on GitHub, so a project can depend on a fixed version (here 0.2.0):
+
+```bash
+uv add "har-datasets @ git+https://github.com/njtwomey/har_datasets@v0.2.0"        # in a uv project
+uv add "har-datasets[viz] @ git+https://github.com/njtwomey/har_datasets@v0.2.0"   # with an extra
+pip install "har-datasets[viz,torch] @ git+https://github.com/njtwomey/har_datasets@v0.2.0"
+```
+
+The extras are `viz` (matplotlib, for `har_datasets.viz`) and `torch` (PyTorch and Lightning, for the deep
+models). The core needs neither. Each GitHub release also has the wheel and sdist attached.
+
+To work on the library itself, clone it and let uv create the environment:
+
 ```bash
 uv sync                 # core
 uv sync --extra viz     # + matplotlib for har_datasets.viz
@@ -51,33 +64,38 @@ result.save(hd.results_dir("pamap2_sgd"))  # .data_caches/results/pamap2_sgd/{re
 ## Datasets
 
 <!-- datasets:begin -->
-| Dataset | Year | Subjects | Rate (Hz) | Placements | Modalities | Activities |
-| --- | --- | ---: | ---: | --- | --- | ---: |
-| [`daphnet_fog`](docs/datasets.md#daphnet_fog) | 2010 | 10 | 64 | ankle, lower_back, thigh | acc | 2 |
-| [`dsads`](docs/datasets.md#dsads) | 2010 | 8 | 25 | chest, knee_left, knee_right, wrist_left, wrist_right | acc, gyro, mag | 19 |
-| [`gotov`](docs/datasets.md#gotov) | 2020 | 28 | 25.6 | ankle_right, chest_left, chest_right, wrist_right | acc | 16 |
-| [`hang_time_har`](docs/datasets.md#hang_time_har) | 2023 | 24 | 50 | wrist_dominant | acc | 10 |
-| [`har70plus`](docs/datasets.md#har70plus) | 2023 | 18 | 50 | lower_back, thigh_right | acc | 7 |
-| [`harth`](docs/datasets.md#harth) | 2021 | 22 | 50 | lower_back, thigh_right | acc | 12 |
-| [`hhar`](docs/datasets.md#hhar) | 2015 | 9 | 50 | waist | acc, gyro | 6 |
-| [`hhar_watch`](docs/datasets.md#hhar_watch) | 2015 | 9 | 50 | wrist | acc, gyro | 6 |
-| [`ku_har`](docs/datasets.md#ku_har) | 2021 | 89 | 100 | waist | acc_body, gyro | 18 |
-| [`mex`](docs/datasets.md#mex) | 2019 | 30 | 100 | thigh, wrist | acc | 7 |
-| [`mhealth`](docs/datasets.md#mhealth) | 2014 | 10 | 50 | ankle_left, chest, wrist_right | acc, ecg, gyro, mag | 12 |
-| [`ntnu_har_children`](docs/datasets.md#ntnu_har_children) | 2024 | 78 | 50 | lower_back, thigh | acc | 13 |
-| [`opportunity`](docs/datasets.md#opportunity) | 2010 | 4 | 30 | ankle_left, ankle_right, forearm_left, forearm_right, hip, knee_right, upper_arm_left, upper_arm_right, upper_back, wrist_left | acc, gyro, mag | 4 |
-| [`opportunity_gestures`](docs/datasets.md#opportunity_gestures) | 2010 | 4 | 30 | ankle_left, ankle_right, forearm_left, forearm_right, hip, knee_right, upper_arm_left, upper_arm_right, upper_back, wrist_left | acc, gyro, mag | 17 |
-| [`pamap2`](docs/datasets.md#pamap2) | 2012 | 9 | 100 | ankle_dominant, chest, wrist_dominant | acc, gyro, hr, mag, temp | 18 |
-| [`realdisp`](docs/datasets.md#realdisp) | 2012 | 17 | 50 | forearm_left, forearm_right, shin_left, shin_right, thigh_left, thigh_right, upper_arm_left, upper_arm_right, upper_back | acc, gyro, mag | 33 |
-| [`sphere_challenge`](docs/datasets.md#sphere_challenge) | 2016 | 10 | 20 | bath, bed1, bed2, hall, kitchen, kitchen_ap, living, lounge_ap, stairs, study, study_ap, toilet, upstairs_ap, wrist_dominant | acc, pir, rssi, video_2d, video_3d, video_in_view | 20 |
-| [`uci_har`](docs/datasets.md#uci_har) | 2016 | 30 | 50 | waist | acc, gyro | 12 |
-| [`usc_had`](docs/datasets.md#usc_had) | 2012 | 14 | 100 | hip_right | acc, gyro | 12 |
-| [`vtt_coniot`](docs/datasets.md#vtt_coniot) | 2022 | 13 | 100 | hip, upper_arm_nondominant, upper_back_nondominant | acc, gyro, mag | 16 |
-| [`wisdm19`](docs/datasets.md#wisdm19) | 2019 | 51 | 20 | pocket, wrist_dominant | acc, gyro | 18 |
+| Dataset | Year | Subjects | Rate (Hz) | Placements | Modalities | Activities | Other tasks |
+| --- | --- | ---: | ---: | --- | --- | ---: | --- |
+| [`daphnet_fog`](docs/datasets.md#daphnet_fog) | 2010 | 10 | 64 | ankle, lower_back, thigh | acc | 2 | - |
+| [`dsads`](docs/datasets.md#dsads) | 2010 | 8 | 25 | chest, knee_left, knee_right, wrist_left, wrist_right | acc, gyro, mag | 19 | - |
+| [`gotov`](docs/datasets.md#gotov) | 2020 | 28 | 25.6 | ankle_right, chest_left, chest_right, wrist_right | acc | 16 | - |
+| [`hang_time_har`](docs/datasets.md#hang_time_har) | 2023 | 24 | 50 | wrist_dominant | acc | 10 | - |
+| [`har70plus`](docs/datasets.md#har70plus) | 2023 | 18 | 50 | lower_back, thigh_right | acc | 7 | - |
+| [`harth`](docs/datasets.md#harth) | 2021 | 22 | 50 | lower_back, thigh_right | acc | 12 | - |
+| [`hhar`](docs/datasets.md#hhar) | 2015 | 9 | 50 | waist | acc, gyro | 6 | - |
+| [`hhar_watch`](docs/datasets.md#hhar_watch) | 2015 | 9 | 50 | wrist | acc, gyro | 6 | - |
+| [`ku_har`](docs/datasets.md#ku_har) | 2021 | 89 | 100 | waist | acc_body, gyro | 18 | - |
+| [`mex`](docs/datasets.md#mex) | 2019 | 30 | 100 | thigh, wrist | acc | 7 | - |
+| [`mhealth`](docs/datasets.md#mhealth) | 2014 | 10 | 50 | ankle_left, chest, wrist_right | acc, ecg, gyro, mag | 12 | - |
+| [`ntnu_har_children`](docs/datasets.md#ntnu_har_children) | 2024 | 78 | 50 | lower_back, thigh | acc | 13 | - |
+| [`opportunity`](docs/datasets.md#opportunity) | 2010 | 4 | 30 | ankle_left, ankle_right, forearm_left, forearm_right, hip, knee_right, upper_arm_left, upper_arm_right, upper_back, wrist_left | acc, gyro, mag | 4 | gestures (17), high_level (5), left_arm_action (11), left_arm_object (23), right_arm_action (13), right_arm_object (23) |
+| [`pamap2`](docs/datasets.md#pamap2) | 2012 | 9 | 100 | ankle_dominant, chest, wrist_dominant | acc, gyro, hr, mag, temp | 18 | - |
+| [`realdisp`](docs/datasets.md#realdisp) | 2012 | 17 | 50 | forearm_left, forearm_right, shin_left, shin_right, thigh_left, thigh_right, upper_arm_left, upper_arm_right, upper_back | acc, gyro, mag | 33 | - |
+| [`sphere_challenge`](docs/datasets.md#sphere_challenge) | 2016 | 10 | 20 | bath, bed1, bed2, hall, kitchen, kitchen_ap, living, lounge_ap, stairs, study, study_ap, toilet, upstairs_ap, wrist_dominant | acc, pir, rssi, video_2d, video_3d, video_in_view | 20 | location (9) |
+| [`uci_har`](docs/datasets.md#uci_har) | 2016 | 30 | 50 | waist | acc, gyro | 12 | - |
+| [`usc_had`](docs/datasets.md#usc_had) | 2012 | 14 | 100 | hip_right | acc, gyro | 12 | - |
+| [`vtt_coniot`](docs/datasets.md#vtt_coniot) | 2022 | 13 | 100 | hip, upper_arm_nondominant, upper_back_nondominant | acc, gyro, mag | 16 | - |
+| [`wisdm19`](docs/datasets.md#wisdm19) | 2019 | 51 | 20 | pocket, wrist_dominant | acc, gyro | 18 | - |
 <!-- datasets:end -->
 
 See [docs/datasets.md](docs/datasets.md) for per-dataset details (placements, units, label mappings and data
 quality notes) and [docs/dataset_survey.md](docs/dataset_survey.md) for a survey of other public datasets.
+
+**Downloads and preparation.** Every download is checked against its pinned sha256; a failed download is retried
+and tried from the file's mirrors. Copying a file with that hash into `<data home>/catalogue/raw/<name>/` lets
+`har prepare` work offline. Preparing is safe from several processes at once: one converts, the others wait and
+load its result. A prepared copy is rebuilt when the builder's version or the dataset's rate, channels, labels,
+tasks, files or splits change; its descriptive information is always current.
 
 ## How a data flow composes
 
@@ -113,8 +131,8 @@ flow added and removed. `notebooks/02a_channel_names.ipynb` walks through all of
 
 **Custom modalities and sites.** The built-in modalities (`acc`, `gyro`, `ecg`, ...) and sites cover worn
 sensors. A dataset with other sensors registers its own where it is defined, without editing the vocabulary:
-`hd.register_modality("pir", "1", kind="binary", description="passive infrared motion sensor")`,
-`hd.register_site("kitchen", description="room: kitchen")`. The kind (`vector`, `scalar` or `binary`) tells
+`hd.register_modality("door", "1", kind="binary", description="door contact sensor: 1 while open")`,
+`hd.register_site("garage", description="room: garage")`. The kind (`vector`, `scalar` or `binary`) tells
 steps how to treat a modality: filters, `Normalise` and `Clip` skip binary channels unless their modality is
 named, and `Resample` keeps them 0 or 1. Registered names then work like built-in ones in `Select`, `Exclude`,
 `into=` and the plots. `sphere_challenge` registers RSSI, PIR and video features this way, and
@@ -127,8 +145,8 @@ accelerometer, gyroscope, magnetometer and what is derived from them. Mirrors ar
 estimates a rotation per session, subject or dataset, into another dataset's frame or the one the target's groups
 share, from moments of the accelerometer and gyroscope; it returns an `Alignment` that `.apply`s to datasets or
 windows (pools included). `RandomRotation` and `Align` do the same inside a flow. Proof of concept in
-`notebooks/10_alignment.ipynb`: random rotations of `uci_har` are undone, and a model trained on `uci_har` goes
-from 0.08 to 0.62 macro F1 on `hhar` once `hhar` is aligned to it.
+`notebooks/10_alignment.ipynb`: random rotations of `uci_har` are largely undone, and a model trained on `uci_har`
+goes from 0.08 to 0.63 macro F1 on `hhar` once `hhar` is aligned to it.
 
 **Standard flows** are available by name: `get_flow("standard")` (acc + gyro, 50 Hz, 2.56 s / 50%),
 `acc_only`, `body_gravity`, `orientation_invariant`, `coarse` (coarse labels for cross-dataset work), `multiscale` (a 1 s ticker with
@@ -149,6 +167,19 @@ Flow.model_validate_json(flow.model_dump_json()) == flow   # True
 # 3. from a config file
 flow = Flow.model_validate_json(open("flow.json").read())
 ```
+
+**Steps check what they are given.** A name the vocabulary does not know (`Select(modalities=["gyroo"])`)
+raises `ValueError`; a known name the dataset lacks is ignored with a warning, so standard flows run on datasets
+with fewer sensors. Parameters are checked when a step is made, cut-offs against the sampling rate when it runs.
+Datasets and windows are immutable, arrays included: `np.array(w.X)` gives a writable copy. Transforms that
+combine samples over time (filters, `Resample`, `Normalise`, `SeparateGravity`, `AddJerk`,
+`VerticalHorizontal`, `AddTilt`) refuse NaN, so put `Interpolate` first: it fills short gaps (binary channels
+from the nearest sample), splits sessions at long ones and warns when it drops a session.
+
+**Your own steps.** Steps live in `har_datasets.flows.steps`, one module per family. To use a step of your own in
+flow JSON, subclass `Step`, give it a `kind: Literal["my_kind"] = "my_kind"` field and decorate it with
+`@register_step`; an unknown kind is refused with the list of registered ones. `Apply` wraps a plain function
+instead (its cache key includes the function's source).
 
 **Branching** (the flow-level analogue of a feature union) is a `Union` step. Each branch runs on the same
 input and their channels are concatenated:
@@ -215,12 +246,12 @@ w.view("5s")                    # any scale as plain Windows: everything that ta
 hd.fit_evaluate(w, LogisticRegression(), features={"1s": "hand_crafted", "5s": "statistical", "20s": "statistical"})
 ```
 
-* `align="end"` (default) uses only the past, as an online system would; `"center"` and `"start"` are also
+* `anchor="end"` (default) uses only the past, as an online system would; `"center"` and `"start"` are also
   available. `label="anchor"` labels a tick by the activity at the tick instead of the label window's mode,
   and `label_scale="5s"` labels by another scale.
 * Ticks whose longest window does not fit in the session are dropped (the first 20 s of each session above);
   `pad=True` keeps them, repeating the session's edge values.
-* A one-scale `Ticker(every=1.28, scales=[2.56], align="start")` produces exactly `Window(size=2.56, step=1.28)`.
+* A one-scale `Ticker(every=1.28, scales=[2.56], anchor="start")` produces exactly `Window(size=2.56, step=1.28)`.
 * Models without `features=` (and per-fold feature transformers) see `X` only. Multi-branch deep models
   over all scales are not built in yet.
 
@@ -243,7 +274,7 @@ lodo = hd.fit_evaluate(pool.model_copy(update={"classes": "common"})().labelled(
 ```
 
 * `datasets="all"` (the default) takes every dataset already downloaded that has the sites. Datasets without
-  them are skipped with a note, as is one that only re-labels another's recordings (`opportunity_gestures`).
+  them are skipped with a note.
   `max_hours` caps each member.
 * Each member's windows are fingerprinted and cached on their own, so adding a dataset only processes that one.
 * `Window(keep_unlabelled=True)` keeps unlabelled windows (label `""`), useful for unsupervised pre-training;
@@ -255,7 +286,8 @@ lodo = hd.fit_evaluate(pool.model_copy(update={"classes": "common"})().labelled(
 ## Several tasks per recording
 
 Some datasets label more than the activity. The SPHERE challenge, for instance, also records which room the
-participant is in. Each extra label track is a *task*, labelled per sample next to the activity and kept aligned
+participant is in, and `opportunity` has six more tracks: gestures, high-level activities, and each arm's action
+and object. Each extra label track is a *task*, labelled per sample next to the activity and kept aligned
 by every step (resampling, trimming, cutting out unlabelled stretches, pooling). One task is the *target*: the
 activity, unless you choose another. Windows get labels for every task by the same rule; `y` holds the target's,
 and `windows.task(name)` switches to another:
@@ -273,9 +305,11 @@ results = hd.fit_evaluate_tasks(w, model, features="hand_crafted")  # {"activity
   or window with `keep_unlabelled=True` and then select the task.
 * `ds.task("location")` does the same for a dataset: `class_durations()`, `relabel()`, `DropUnlabelled` and
   `hd.viz.plot_labels` then work on rooms. `Relabel(task="location", mapping={"bed1": "bedroom", "bed2": "bedroom"})`
-  merges rooms and leaves the target alone.
+  merges rooms and leaves the target alone. `Relabel(task="gestures", unlabelled="null")` gives the time between
+  gestures a class of its own, so that a model can also say "no gesture".
 * `windows.task(...)` has a fingerprint of its own, so features and models are cached per task.
-  `fit_evaluate_tasks` uses the same folds for every task.
+  `fit_evaluate_tasks` uses the same folds for every task, so the results pair up by subject; give it a
+  precomputed feature matrix (one row per window) to compute the features once for every task.
 * A fitted model remembers its task: `hd.fit(rooms, model).evaluate(test)` scores the room even when the target
   of `test` is the activity. Reports record the task in `provenance.task`.
 * Each task gets its own model; models that predict several tasks jointly are not built in.
@@ -283,10 +317,13 @@ results = hd.fit_evaluate_tasks(w, model, features="hand_crafted")  # {"activity
   `RawSession(..., tasks={"location": labels_per_sample})`. Datasets with only the activity are stored and cached
   exactly as before.
 
+`notebooks/12_several_tasks.ipynb` goes through all of this on Opportunity: the tracks of one recording, windows
+for every task, one evaluation per task on shared folds, a null class for gestures and a model per task.
+
 ## Caching
 
-Every dataset from the registry carries a **fingerprint**: a hash of its name, builder version and pinned
-file hashes. Each declarative step derives its output's fingerprint as `hash(parent fingerprint, step JSON)`.
+Every dataset from the registry carries a **fingerprint**: a hash of its name, builder version, pinned
+file hashes and the information that shapes its data (rate, channels, labels, tasks, splits). Each declarative step derives its output's fingerprint as `hash(parent fingerprint, step JSON)`.
 Windows and feature matrices extend the same chain. A key therefore describes *how a result was made*,
 whichever flow made it:
 
@@ -300,13 +337,17 @@ b(ds, cache=cache)                                   # resumes after SeparateGra
 
 * Results of ad-hoc code (`ds.select(...)` called directly) have no fingerprint and are never cached, so stale
   hits are impossible.
+* Keys include the package version, so a new version recomputes what it needs. Writes are atomic (several
+  processes can share a cache) and a damaged entry is recomputed. `cache.usage()` reports the space taken,
+  `cache.prune(max_bytes=20 * 2**30, unused_for=timedelta(days=30))` removes the least recently used entries, and
+  `har clean --cache` removes them all.
 * `persist="windows"` (the default) writes windows and features to disk. `"all"` also writes every
   intermediate dataset, and `"none"` keeps everything in memory.
 * `compute_features(windows, features, cache)` computes features once for all windows. Extractors are
   stateless per window, so `fit_evaluate(windows, classifier, features=F)` reuses them across every fold without
   leakage. The benchmark does this automatically.
 * `Cache(models=True)` also stores every fold's **fitted model**, keyed by the data (windows and features),
-  the model's parameters and the fold's training subjects. Repeating an identical fit loads it instead of
+  the model's parameters and the fold's training windows. Repeating an identical fit loads it instead of
   refitting, and `evaluation.model(fold, cache)` reloads one. Models are saved with
   `hd.save_model` / `hd.load_model`: a class with `save(directory)` and a classmethod `load(directory)`
   stores itself (native checkpoints), anything else is pickled with joblib, and a `model.json` manifest records
@@ -332,13 +373,22 @@ Every extractor maps `(n, channels, time)` to a 2D matrix with readable names
 | `correlation` | cross-channel correlation (all pairs or within sensor) |
 | `ecdf`, `raw` | ECDF representation, flattened raw signal |
 
-Presets: `hand_crafted` (fast, strong default), `comprehensive` (everything except EMD), and one per family.
-Use them with `make_features(name, fs)`, or compose extractors directly.
+Presets: `hand_crafted` (fast, strong default), `comprehensive` (everything except EMD, without repeated
+columns), and one per family. Use them with `make_features(name, fs)`, or compose extractors directly.
+Extractors that measure time or frequency need `fs`; `make_features` and `FeatureSet.build` pass the windows'
+rate. Filter-bank bands start where the window can resolve them (2 / duration: 0.78 Hz for 2.56 s windows);
+measure lower bands on whole sessions with `Bandpass(..., into=...)`. Feature matrices are float32.
+
+Features are computed in parallel batches (`compute_features(..., n_jobs=None)`: every core, or one inside a
+joblib worker, so nothing is oversubscribed). Results never depend on `n_jobs`, and execution settings are not
+part of any cache key. Without a `Cache`, the features of fingerprinted windows are kept in memory
+(`hd.features.feature_memory`, 2 GiB by default, least recently used first), so repeated evaluations on the same
+windows compute them once.
 
 ### Learned features
 
 `SparseCodingFeatures` (a dictionary of short multichannel atoms; scikit-learn only) and
-`models.deep.ConvAutoencoderFeatures` (the code of a 1D convolutional autoencoder; `torch` extra) are fitted to
+`ConvAutoencoderFeatures` (the code of a 1D convolutional autoencoder; `torch` extra, imported when fitted) are fitted to
 data, so they are part of the model. `hd.fit_features` fits one per outer fold, on that fold's training subjects
 only, and `fit_evaluate` uses fold *k*'s extractor for fold *k*:
 
@@ -380,6 +430,11 @@ c = hd.fit_evaluate(windows, LogisticRegression(), features=sc.with_columns(*com
   the whole training fold and is scored on the held-out subjects. This is nested CV, so the test subjects never
   influence tuning. Use `n_iter=20` for a randomised search over the same grid, and `scoring=` to change the
   selection metric. The parameters each fold chose are recorded in the results.
+* **`n_jobs`**: folds run in parallel by default, one process per fold up to the number of cores. Evaluations of
+  fewer than 2,000 windows, and models that parallelise themselves (`n_jobs=-1` forests, torch), stay sequential,
+  and the memory the inputs need caps the number of processes. Workers get the feature matrix through shared
+  memory, never the windows. Results do not depend on `n_jobs`. A pipeline that starts with stateless feature
+  extractors (`make_pipeline(StatisticalFeatures(), StandardScaler(), model)`) has that start computed once too.
 
 ```python
 from sklearn.ensemble import HistGradientBoostingClassifier
@@ -392,7 +447,7 @@ result = hd.fit_evaluate(
     features=FeatureUnion([("stats", StatisticalFeatures()), ("wavelets", WaveletFeatures())]),
     strategy="kfold-5",
     grid_search={"learning_rate": [0.05, 0.1], "max_leaf_nodes": [15, 31, 63]},
-    n_jobs=5,                                   # outer folds in parallel
+    n_jobs=5,                                   # outer folds in parallel (default: chosen for you)
 )
 [f.best_params for f in result.report.folds]  # what each fold chose
 ```
@@ -425,7 +480,7 @@ hd.fit_evaluate(windows, model=clf, strategy="loso")
 ```
 
 `HARDataModule` and `HARClassifierModule` can also be used directly with a `lightning.Trainer`
-(see `src/demo/deep_learning.py`). Early stopping uses a validation split taken from the training subjects.
+(see `examples/deep_learning.py`). Early stopping uses a validation split taken from the training subjects.
 
 ### Sequence models
 
@@ -472,7 +527,12 @@ r = hd.fit_evaluate(windows, crf, features="hand_crafted", strategy=folds)
   a = hd.fit_evaluate(windows_a, model, features="hand_crafted", strategy=folds)
   b = hd.fit_evaluate(windows_b, model, features="hand_crafted", strategy=a.fold_subjects)
   ```
-* **Validation is nested.** Tuning and early stopping only ever see the training fold, split by subject.
+* **Validation is nested.** Tuning and early stopping only ever see the training fold, split by subject. Subjects
+  reach the model as `groups`, also inside pipelines and searches, and a search whose inner folds ignore them
+  is flagged. Sequence models cannot be tuned with `grid_search=` yet.
+* **Unlabelled windows** (from `keep_unlabelled=True` or a pool) are left out of training and scoring.
+  Reported labels are the model's own `predict()`; probabilities feed the probabilistic metrics. A fold whose
+  probabilities are not finite keeps its label metrics, with a warning, and has no probabilistic ones.
 * **Fit once, predict anything.** `fitted = hd.fit(windows, model, features=...)` trains on all the windows (tuned
   by subject with `grid_search=`); `fitted.predict(new_windows)` gives every window's label and class
   probabilities, labelled or not, and `fitted.evaluate(other)` the same complete report as `fit_evaluate`.
@@ -487,7 +547,7 @@ r = hd.fit_evaluate(windows, crf, features="hand_crafted", strategy=folds)
 
 ```
 EvaluationReport
-├── strategy, classes, schema_version
+├── strategy, classes, all_classes (the windows' full class list, which fixes plot colours), schema_version
 ├── provenance: dataset, windows fingerprint and recipe (the flow or pool), features, model, package
 │               versions, time
 ├── folds[]: fold, train_subjects, test_subjects, n_train, n_test, fit/predict seconds,
@@ -519,10 +579,11 @@ r.pooled.confusion.frame("true")                # row-normalised contingency tab
 ```
 
 Undefined values (recall of a class a test subject never performed, AUROC with one class) are `null`, never
-NaN. Macro and weighted averages run over the classes present in the true labels. Every number comes from
-`har_datasets.evaluation.metrics.compute_report` (window metrics) and `har_datasets.evaluation.timeline`
-(segment metrics: per-window scores cannot tell flickering predictions from slightly late ones). Reports
-written before provenance and segments existed (schema version 1) still load.
+NaN. Macro and weighted averages run over the classes in the true or the predicted labels, as in scikit-learn.
+Every number comes from `har_datasets.evaluation.metrics.compute_report` (window metrics) and
+`har_datasets.evaluation.timeline` (segment metrics: per-window scores cannot tell flickering predictions from
+slightly late ones). Reports written by earlier versions (schema versions 1 and 2) still load; a report from a
+newer version is refused with a message saying so.
 
 `notebooks/04_predictions.ipynb` goes through everything one evaluation measures;
 `notebooks/04a_ways_of_evaluating.ipynb` compares strategies, shows what a window-level (leaky) split does,
@@ -575,48 +636,138 @@ viz.plot_timeline({"logistic": a, "two-stage CRF": b})          # true and predi
 viz.plot_critical_difference(hd.compare({...}))      # mean ranks, with groups not significantly different
 ```
 
-A class keeps its colour from plot to plot (pass the dataset's `classes`). Past eight classes, colours repeat
-with a hatch texture rather than inventing new hues, and every multi-series plot has a legend.
+A class keeps its colour from plot to plot: colours follow the dataset's full class list (`ds.classes`, which
+windows and reports keep even when some classes are filtered out). `plot_timeline` takes it from the report,
+or from `classes=`. Past eight classes, colours repeat with a hatch texture rather than inventing new hues, and
+every multi-series plot has a legend.
+
+Long recordings stay quick to draw. `plot_session` and `plot_signals` draw at most `points` points per line
+(4,000 by default): a longer span becomes the minimum and maximum of each short stretch, which looks the same at
+screen resolution and keeps every peak (`points=None` draws every sample). Activity strips draw one shape per
+class, however many segments there are.
+
+Without `ax`, each function opens a new matplotlib figure. Notebooks show and close them for you; in a script,
+close each one after saving it (`plt.close(fig)` or `plt.close("all")`), or they stay in memory and matplotlib
+warns once more than 20 are open.
 
 ## Configuration
 
-Settings come from environment variables or a `.env` file (see `.env.example`):
+Settings come from environment variables or a `.env` file (see `.env.example`), looked for in the working
+directory and its parents up to the project root; a relative path in it is relative to the `.env` file:
 
 | variable | default | meaning |
 |---|---|---|
-| `HAR_DATA_HOME` | `.data_caches` | everything written: `catalogue/{raw,processed}/<name>`, `cache/`, `results/`. Unset, the first `.data_caches` in the working directory or a parent is used, so notebooks in a sub-folder find the project's data |
+| `HAR_DATA_HOME` | `.data_caches` | everything written: `catalogue/{raw,processed}/<name>`, `cache/`, `results/`. Unset, the first `.data_caches` in the working directory or a parent up to the project root (the folder with `pyproject.toml` or `.git`) is used, so notebooks in a sub-folder find the project's data |
 | `HAR_LOG_LEVEL` | `INFO` | level used by `enable_logging()` |
 | `HAR_LOG_FILE` | unset | also log to this file |
 
-Logging uses loguru. It is silent by default, like any library, until you call `hd.enable_logging()`.
+Logging uses loguru. It is silent by default, like any library, until you call `hd.enable_logging()`. That
+only adds the package's messages: your application's own loguru messages print as before. A script can pass
+`also=["__main__"]` to give its own messages the same level and format.
 
-## Command line, scripts, benchmark and demos
+## Command line, benchmark and examples
 
 ```bash
-uv run har datasets                       # list datasets
-uv run har info pamap2                    # metadata
-uv run har prepare pamap2 uci_har         # download + convert
+uv run har datasets                       # list datasets (* marks those prepared locally)
+uv run har info pamap2                    # metadata as JSON
+uv run har prepare pamap2 uci_har         # download + convert (every dataset if none is named)
+uv run har prepare --keep-going           # every dataset, carrying on past failures (make prepare)
+uv run har checksums pamap2               # compare downloaded files with their pinned sha256
+uv run har urls                           # check that every download link still answers (nothing is downloaded)
+uv run har clean                          # how much space the cache, downloads, datasets and results take
+```
 
-uv run python -m benchmark run --suite smoke
-uv run python -m benchmark report
-uv run python -m demo.quickstart          # also: flows, features, sklearn_interop, deep_learning, ...
+`har --help` and `har <command> --help` list every option.
+
+**Benchmark.** `har bench` runs *suites*: grids of datasets, flows, models and evaluation strategies.
+
+```bash
+uv run har bench list                     # the suites, and the flows and models a run can choose from
+uv run har bench run --suite smoke        # one small dataset, one quick model
+uv run har bench run --suite linear --only-prepared                  # linear models, every prepared dataset
+uv run har bench run --suite standard --datasets '["uci_har"]' --models '["rf_hand_crafted"]'
+uv run har bench report --markdown docs/benchmarks.md               # tables per suite (make report)
+```
+
+Each experiment is saved in its own folder under `results/benchmark/<suite>/` (`results.json`,
+`predictions.parquet` and `experiment.json`), and a run skips those already done (`--rerun` recomputes them).
+`summary.csv` lists every experiment saved for the suite, whichever run made it. A `kfold-<k>` strategy on a
+dataset with fewer than `k` subjects runs as `loso` (the summary's `evaluated_as`). `--flows`, `--models`,
+`--strategies` and `--features` replace the suite's own; `--only-prepared` skips datasets that are not
+downloaded yet. The same from Python:
+
+```python
+from har_datasets.benchmark import SUITES, Suite, run_suite
+from har_datasets.flows import get_flow
+
+run_suite(SUITES["smoke"])
+mine = Suite(name="mine", datasets=["uci_har", "pamap2"], models=["logreg_ecdf", "rf_hand_crafted"],
+             flows={"standard": get_flow("standard"), "acc_only": get_flow("acc_only")}, strategies=["kfold-5"])
+summary = run_suite(mine)               # one row per experiment, also in results/benchmark/mine/summary.csv
+```
+
+**Examples.** `examples/` has short scripts that each show one part of the library on a real dataset:
+`quickstart.py`, `flows.py`, `features.py`, `sklearn_interop.py`, `tuning.py`, `cross_dataset.py`,
+`custom_dataset.py` (fully offline) and `deep_learning.py` (the `torch` extra). Run one with
+`uv run python examples/quickstart.py --dataset usc_had`; `--help` lists its options.
+
+### Freeing disk space
+
+Everything the package writes is under the data home (see [Configuration](#configuration)), and it adds up:
+raw downloads can take tens of gigabytes. `har clean` shows how much each part takes, and deletes the parts you
+choose:
+
+| flag | deletes | afterwards |
+|---|---|---|
+| `--cache` | `cache/`: flows, features and fitted models | recomputed when needed |
+| `--raw` | `catalogue/raw/`: downloads and extracted files | prepared datasets still load; rebuilding one downloads it again |
+| `--processed` | `catalogue/processed/`: prepared datasets | downloaded (if needed) and converted again on next use |
+| `--results` | `results/`: saved evaluations and benchmark results | gone for good |
+| `--all` | all of the above | |
+
+`--dry-run` lists what would go and its size, and every run ends with the space freed. Only those folders of the
+configured data home are touched; a folder that is a link to another disk is emptied, not removed. The Makefile
+wraps the usual cases:
+
+```bash
+make clean          # build and tool artefacts (.pytest_cache, dist, __pycache__, ...); never data
+make clean-cache    # har clean --cache
+make clean-raw      # har clean --raw
+make clean-all      # all three; keeps prepared datasets and results
 ```
 
 ## Development
 
 ```bash
-make install      # uv sync --all-extras
-make format       # ruff format + safe fixes
-make check        # lint, strict mypy, fast tests, generated-docs check (what CI runs)
-make test         # full test suite including deep-learning tests
-make docs         # regenerate docs/ and the table above
-make help         # everything else
+make install        # uv sync --all-extras
+make format         # ruff format + safe fixes
+make check          # lint, strict mypy, fast tests, generated-docs check and the documentation site
+make test           # full test suite including deep-learning tests
+make coverage       # fast tests with coverage; fails below the floor CI uses
+make test-examples  # run every script in examples/ on small synthetic data
+make docs           # regenerate docs/ and the table above
+make site           # build the documentation site into build/site (make site-serve to browse it)
+make prepare        # download and convert every dataset, carrying on past failures
+make help           # everything else
 ```
 
 Tests mirror the source tree (`tests/har_datasets/features/test_wavelets.py` tests
 `src/har_datasets/features/wavelets.py`). Tests that download real data are opt-in: `make test-network`.
 
-Before merging into `master` or releasing, also run `make test-notebooks`. It runs every notebook in
+**Documentation site.** `make site` builds an API reference from the docstrings (MkDocs Material with
+mkdocstrings, the `docs` dependency group), one page per subpackage, together with this README, `docs/*.md` and
+the changelog. Any warning, such as a broken link, fails the build. `.github/workflows/docs.yml` publishes it to
+GitHub Pages on every push to `main`, once the repository variable `PUBLISH_DOCS` is `true` and Pages is set
+to deploy from GitHub Actions; until then nothing is published.
+
+**Continuous integration** (`.github/workflows/ci.yml`) runs on every pull request and push to `main`:
+lint, strict mypy, the generated-docs check and the site build; the fast tests on Linux with Python 3.12, 3.13
+and 3.14 and on macOS, with a coverage floor on one of them; the fast tests with the lowest dependency versions
+`pyproject.toml` allows; and the fast tests against the built wheel installed without extras. Environments come
+from `uv.lock` (`uv sync --locked`), and on Linux PyTorch comes from its CPU-only index. Every Monday,
+`.github/workflows/links.yml` runs `har urls` to check that every dataset's download links still answer.
+
+Before merging into `main` or releasing, also run `make test-notebooks`. It runs every notebook in
 `notebooks/` and fails on any error, on a notebook that runs past its time budget, or on output that shows a local
 path. The notebooks are run in memory and never saved, so their committed outputs don't change. They do use your
 data home: missing datasets are downloaded, and flows, features, models and results are cached there. With the
@@ -624,6 +775,19 @@ datasets prepared and the caches warm, the whole set takes about 40 minutes. Bud
 `tests/test_notebooks.py`; `HAR_NOTEBOOK_BUDGET_SCALE=3` allows three times as long, e.g. for a cold cache.
 `make test-notebooks NB=alignment` runs only the notebooks whose names match. `make notebooks` re-runs them and
 saves the new outputs.
+
+### Releasing
+
+1. `make version V=0.2.0` sets the version in `pyproject.toml`, `uv.lock` and `CITATION.cff`.
+2. In `CHANGELOG.md`, move the notes under "Unreleased" to a new `## [0.2.0] - YYYY-MM-DD` section.
+3. Merge into `main` once `make check` and `make test-notebooks` pass.
+4. Tag the merge commit and push the tag: `git tag v0.2.0` then `git push origin v0.2.0`.
+
+Pushing the tag starts `.github/workflows/release.yml`. It checks that the tag matches the version, builds the
+sdist and wheel, runs the fast tests against the wheel installed without extras, and creates a GitHub release
+with both files and the version's CHANGELOG section as notes. Publishing to PyPI is off until the repository
+variable `PUBLISH_TO_PYPI` is `true`; it then uploads with PyPI's trusted publishing, from the `pypi`
+environment. After a release, `make version V=0.3.0.dev0` starts the next version.
 
 ## License
 

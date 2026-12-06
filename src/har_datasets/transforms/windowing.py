@@ -8,20 +8,21 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from fractions import Fraction
 from typing import Literal
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 from pydantic import BaseModel, ConfigDict, Field
-from scipy.signal import resample_poly
 
 from har_datasets.core.dataset import UNLABELLED, HARDataset
 from har_datasets.core.types import FloatArray, IntArray, StrArray
 from har_datasets.core.windows import Track, View, Windows
 from har_datasets.logging import logger
+from har_datasets.transforms._select import require_finite
+from har_datasets.transforms.resample import resample_session, resampled_length
 
-type Align = Literal["end", "center", "start"]
+#: where multi-scale windows sit relative to their tick (see :func:`make_multiscale_windows`)
+type Anchor = Literal["end", "center", "start"]
 
 
 def make_windows(
@@ -36,9 +37,10 @@ def make_windows(
     """Slide a window of ``size`` seconds with stride ``step`` seconds (default: ``size``, no overlap).
 
     Windows never cross session boundaries. Each window gets a label by ``label="mode"`` (most
-    frequent sample label, including "unlabelled") or ``label="center"``. Windows whose dominant label
-    covers less than ``min_purity`` of the window are dropped, as are unlabelled windows unless
-    ``keep_unlabelled`` (their label is then ``""``).
+    frequent sample label, including "unlabelled"; a tie goes to the label of the window's centre sample when it is
+    one of the tied labels, else to the first of them in ``classes`` order, unlabelled first) or ``label="center"``
+    (the label of the centre sample). Windows whose label covers less than ``min_purity`` of the window are
+    dropped, as are unlabelled windows unless ``keep_unlabelled`` (their label is then ``""``).
 
     Every other task of the dataset (such as the room, see :attr:`~har_datasets.core.dataset.HARDataset.tasks`) is
     labelled by the same rule, into ``Windows.tasks``. The target task (the activity, unless
@@ -62,11 +64,13 @@ def make_windows(
             continue
         # (n, C, T) view without copying the session
         Xs.append(sliding_window_view(s.data, T, axis=0)[::S][:n])
-        win_codes, win_purity = _label_windows(s.labels, T, S, n, len(dataset.classes), label)
+        first = np.arange(n) * S
+        at = None if label == "mode" else first + T // 2
+        win_codes, win_purity = _label_windows(s.labels, first, T, len(dataset.classes), at)
         codes.append(win_codes)
         purity.append(win_purity)
         for name, classes in dataset.tasks.items():
-            win_codes, win_purity = _label_windows(s.tasks[name], T, S, n, len(classes), label)
+            win_codes, win_purity = _label_windows(s.tasks[name], first, T, len(classes), at)
             task_codes[name].append(win_codes)
             task_purity[name].append(win_purity)
         subj.append(np.full(n, s.subject, dtype=object))
@@ -121,13 +125,27 @@ def make_windows(
 
 
 def _label_windows(
-    labels: np.ndarray, T: int, S: int, n: int, n_classes: int, label: str
-) -> tuple[np.ndarray, FloatArray]:
-    """Label code (-1: unlabelled) and purity of the first ``n`` windows of ``T`` samples, one every ``S``."""
-    lab = sliding_window_view(labels, T)[::S][:n].astype(np.int16) + 1  # 0 == unlabelled
+    labels: np.ndarray, first: IntArray, length: int, n_classes: int, at: IntArray | None = None, pad: bool = False
+) -> tuple[IntArray, FloatArray]:
+    """Label code (-1: unlabelled) and purity of the windows of ``length`` samples starting at samples ``first``.
+
+    With ``at=None``, the most frequent label, unlabelled included; a tie goes to the window's centre sample when its
+    label is one of the tied labels (a window half walking, half sitting is labelled by what happens in its middle),
+    else to the first of them in class order, unlabelled first. Otherwise, the label of sample ``at`` of each window.
+    The purity is the fraction of the window with that label. With ``pad``, samples beyond the session (of windows
+    that overhang it) count as unlabelled.
+    """
+    lab = _gather(labels.astype(np.int16) + 1, first, length, pad, fill=0)  # 0 == unlabelled
     counts = np.stack([(lab == k).sum(axis=1) for k in range(n_classes + 1)], axis=1)
-    codes = counts.argmax(axis=1) if label == "mode" else lab[:, T // 2]
-    return codes - 1, counts[np.arange(n), codes] / T
+    rows = np.arange(len(lab))
+    if at is None:
+        centre = lab[:, length // 2].astype(np.int64)
+        codes = counts.argmax(axis=1)
+        codes = np.where(counts[rows, centre] == counts[rows, codes], centre, codes)
+    else:
+        codes = labels[at].astype(np.int64) + 1
+    purity: FloatArray = counts[rows, codes] / length
+    return codes - 1, purity
 
 
 def _names(classes: Sequence[str], codes: np.ndarray) -> StrArray:
@@ -154,27 +172,22 @@ class Scale(BaseModel):
         return f"{self.size:g}s"
 
 
-def _first_index(anchor: IntArray, length: int, align: Align) -> IntArray:
-    """Index of the first sample of each window of ``length`` samples anchored at sample ``anchor``."""
-    if align == "end":  # the window ends at (and includes) the anchor: only the past
-        return anchor - length + 1
-    if align == "center":
-        return anchor - length // 2
-    return anchor
+def _first_index(tick: IntArray, length: int, anchor: Anchor) -> IntArray:
+    """Index of the first sample of each window of ``length`` samples anchored at sample ``tick``."""
+    if anchor == "end":  # the window ends at (and includes) the tick: only the past
+        return tick - length + 1
+    if anchor == "center":
+        return tick - length // 2
+    return tick
 
 
-def _resample_session(data: np.ndarray, fs_in: float, fs_out: float) -> np.ndarray:
-    if fs_out == fs_in:
-        return data
-    ratio = (Fraction(str(fs_out)) / Fraction(str(fs_in))).limit_denominator(1000)
-    out = resample_poly(data.astype(np.float64), ratio.numerator, ratio.denominator, axis=0, padtype="line")
-    return np.asarray(out, dtype=np.float32)
-
-
-def _gather(data: np.ndarray, first: IntArray, length: int, pad: bool, fill: float | None = None) -> np.ndarray:
+def _gather(
+    data: np.ndarray, first: IntArray, length: int, pad: bool, fill: float | None = None, out: np.ndarray | None = None
+) -> np.ndarray:
     """``data[first[i] : first[i] + length]`` for every i, stacked (as ``(n, channels, length)`` for 2D data).
 
     With ``pad``, windows may overhang the session: missing samples repeat the edge value (or are ``fill``).
+    With ``out``, the windows are written into it (and it is returned).
     """
     if pad:
         widths = [(length, length)] + [(0, 0)] * (data.ndim - 1)
@@ -183,7 +196,11 @@ def _gather(data: np.ndarray, first: IntArray, length: int, pad: bool, fill: flo
         else:
             data = np.pad(data, widths, mode="constant", constant_values=fill)
         first = first + length
-    return np.asarray(sliding_window_view(data, length, axis=0)[first])
+    windows = sliding_window_view(data, length, axis=0)
+    if out is None:
+        return np.asarray(windows[first])
+    out[...] = windows[first]
+    return out
 
 
 @dataclass(frozen=True)
@@ -212,14 +229,32 @@ def _plan(dataset: HARDataset, scales: Sequence[Scale | float], label_scale: str
     return _Plan(names, rates, lengths, primary, round(specs[primary].size * dataset.fs))
 
 
-def _label_ticks(
-    labels: np.ndarray, anchor: IntArray, first: IntArray, length: int, n_classes: int, label: str, pad: bool
-) -> tuple[IntArray, np.ndarray]:
-    """Label code (0 == unlabelled, else class index + 1) and purity of every tick's label window."""
-    lab = _gather(labels.astype(np.int64) + 1, first, length, pad, fill=0)
-    counts = np.stack([(lab == k).sum(axis=1) for k in range(n_classes + 1)], axis=1)
-    codes = counts.argmax(axis=1) if label == "mode" else labels[anchor].astype(np.int64) + 1
-    return codes, counts[np.arange(len(lab)), codes] / length
+def _cut(
+    dataset: HARDataset, plan: _Plan, kept_ticks: Sequence[tuple[int, list[IntArray]]], binary: list[int], pad: bool
+) -> list[np.ndarray]:
+    """Every scale's windows, ``(ticks, channels, length)`` float32 arrays.
+
+    The windows are written straight into their arrays, one session (resampled once per rate) at a time, so the
+    peak memory is the result and one session's copies.
+
+    Args:
+        dataset: The sessions.
+        plan: The scales.
+        kept_ticks: ``(session index, first samples of each scale's windows)`` for every session with kept ticks.
+        binary: Indices of binary channels (resampled by the nearest sample).
+        pad: Whether windows may overhang their session.
+    """
+    n = sum(len(firsts[0]) for _, firsts in kept_ticks)
+    stacked = [np.empty((n, len(dataset.channels), length), dtype=np.float32) for length in plan.lengths]
+    row = 0
+    for i, firsts in kept_ticks:
+        data = dataset.sessions[i].data
+        resampled = {f: resample_session(data, dataset.fs, f, binary)[0] for f in set(plan.rates)}
+        m = len(firsts[0])
+        for j, (f, length) in enumerate(zip(plan.rates, plan.lengths, strict=True)):
+            _gather(resampled[f], firsts[j], length, pad, out=stacked[j][row : row + m])
+        row += m
+    return stacked
 
 
 def make_multiscale_windows(
@@ -227,7 +262,7 @@ def make_multiscale_windows(
     every: float,
     scales: Sequence[Scale | float],
     *,
-    align: Align = "end",
+    anchor: Anchor = "end",
     label: Literal["mode", "anchor"] = "mode",
     label_scale: str | None = None,
     min_purity: float = 0.0,
@@ -237,21 +272,23 @@ def make_multiscale_windows(
     """Windows of several lengths anchored to a common ticker.
 
     A tick fires every ``every`` seconds from the start of each session. At every tick, one window per scale is
-    cut, all anchored at the tick: with ``align="end"`` (default) each window ends at the tick, so a 1 s, a 5 s
+    cut, all anchored at the tick: with ``anchor="end"`` (default) each window ends at the tick, so a 1 s, a 5 s
     and a 20 s window see the last second, the last five and the last twenty: fast and slow context for the
     same moment, using only the past. ``"center"`` centres them on the tick, ``"start"`` starts them there.
 
     The label of a tick comes from the window of ``label_scale`` (default: the shortest scale): its most frequent
-    sample label (``label="mode"``) or the label at the tick itself (``"anchor"``). That scale becomes ``X`` of
-    the result; the others are its ``views`` (see :class:`~har_datasets.core.windows.Windows`). Every other task of
-    the dataset is labelled the same way, into ``Windows.tasks``; the target task alone decides which ticks are kept
-    (as in :func:`make_windows`).
+    sample label (``label="mode"``, ties broken as in :func:`make_windows`, by the label window's centre sample) or
+    the label at the tick itself (``"anchor"``). That scale becomes ``X`` of the result; the others are its
+    ``views`` (see :class:`~har_datasets.core.windows.Windows`). Every other task of the dataset is labelled the same
+    way, into ``Windows.tasks``; the target task alone decides which ticks are kept (as in :func:`make_windows`).
 
     Args:
         dataset: Input sessions.
         every: Tick period in seconds (the stride between consecutive rows).
-        scales: Window lengths in seconds, or :class:`Scale` objects to also set a per-scale sampling rate.
-        align: Where windows sit relative to their tick.
+        scales: Window lengths in seconds, or :class:`Scale` objects to also set a per-scale sampling rate (the
+            sessions are then resampled as by :func:`~har_datasets.transforms.resample`: binary channels keep the
+            nearest sample, so they stay 0 or 1).
+        anchor: Where windows sit relative to their tick.
         label: How a tick is labelled from its label window.
         label_scale: Name (``"5s"``) of the scale whose window gives the label; default the shortest.
         min_purity: Drop ticks whose label covers less than this fraction of the label window.
@@ -263,49 +300,56 @@ def make_multiscale_windows(
         Multi-scale windows, one row per kept tick.
 
     Raises:
-        ValueError: On empty, duplicate or too short scales, an unknown ``label_scale``, or if no tick is kept.
+        ValueError: On empty, duplicate or too short scales, an unknown ``label_scale``, if no tick is kept, or if
+            a scale has its own rate and a signal has non-finite values (fill them first with
+            :func:`~har_datasets.transforms.interpolate_missing`).
     """
     if label not in {"mode", "anchor"}:
         raise ValueError("label must be 'mode' or 'anchor'")
     plan = _plan(dataset, scales, label_scale)
+    binary = [i for i, c in enumerate(dataset.channels) if c.kind == "binary"]
+    if any(f != dataset.fs for f in plan.rates):
+        signals = [i for i in range(len(dataset.channels)) if i not in binary]
+        require_finite(dataset, signals, "multi-scale windows with their own rate")
     p = plan.primary
-    Xs: list[list[np.ndarray]] = [[] for _ in plan.names]
+    lengths = [plan.label_len, *plan.lengths]  # the label window, then one per scale
+    kept_ticks: list[tuple[int, list[IntArray]]] = []  # per session: (index, first samples of each scale's windows)
     codes, purity, subj, sess, start = [], [], [], [], []
     task_codes: dict[str, list[np.ndarray]] = {name: [] for name in dataset.tasks}
     task_purity: dict[str, list[np.ndarray]] = {name: [] for name in dataset.tasks}
     offsets = np.zeros(len(plan.names))
-    for i, s in enumerate(dataset.sessions):
+    for i, s in enumerate(dataset.sessions):  # which ticks to keep, and their labels
         ticks = np.arange(int(np.floor((len(s) - 1) / dataset.fs / every + 1e-9)) + 1) * every
-        anchor = np.round(ticks * dataset.fs).astype(np.int64)
-        resampled = {f: _resample_session(s.data, dataset.fs, f) for f in set(plan.rates)}
-        firsts = [_first_index(anchor, plan.label_len, align)]  # the label window, then one per scale
+        at = np.round(ticks * dataset.fs).astype(np.int64)
+        firsts = [_first_index(at, plan.label_len, anchor)]
         bounds = [len(s)]
         for f, length in zip(plan.rates, plan.lengths, strict=True):
-            firsts.append(_first_index(np.round(ticks * f).astype(np.int64), length, align))
-            bounds.append(len(resampled[f]))
+            firsts.append(_first_index(np.round(ticks * f).astype(np.int64), length, anchor))
+            bounds.append(resampled_length(len(s), dataset.fs, f))
         valid = np.ones(len(ticks), dtype=bool)
         if not pad:
-            for first, length, bound in zip(firsts, [plan.label_len, *plan.lengths], bounds, strict=True):
+            for first, length, bound in zip(firsts, lengths, bounds, strict=True):
                 valid &= (first >= 0) & (first + length <= bound)
         idx = np.flatnonzero(valid)
-        tick_codes, tick_purity = _label_ticks(
-            s.labels, anchor[idx], firsts[0][idx], plan.label_len, len(dataset.classes), label, pad
+        by_anchor = None if label == "mode" else at[idx]
+        tick_codes, tick_purity = _label_windows(
+            s.labels, firsts[0][idx], plan.label_len, len(dataset.classes), by_anchor, pad
         )
-        keep = (tick_purity >= min_purity) & (keep_unlabelled | (tick_codes != 0))
+        keep = (tick_purity >= min_purity) & (keep_unlabelled | (tick_codes != -1))
         kept = idx[keep]
         if len(kept) == 0:
             continue
+        kept_ticks.append((i, [first[kept] for first in firsts[1:]]))
         t0 = firsts[p + 1][kept] / plan.rates[p]
-        for j, (f, length) in enumerate(zip(plan.rates, plan.lengths, strict=True)):
-            Xs[j].append(_gather(resampled[f], firsts[j + 1][kept], length, pad))
+        for j, f in enumerate(plan.rates):
             offsets[j] += (firsts[j + 1][kept] / f - t0).sum()
-        codes.append(tick_codes[keep] - 1)
+        codes.append(tick_codes[keep])
         purity.append(tick_purity[keep])
         for name, classes in dataset.tasks.items():
-            task_tick_codes, task_tick_purity = _label_ticks(
-                s.tasks[name], anchor[kept], firsts[0][kept], plan.label_len, len(classes), label, pad
+            task_tick_codes, task_tick_purity = _label_windows(
+                s.tasks[name], firsts[0][kept], plan.label_len, len(classes), None if label == "mode" else at[kept], pad
             )
-            task_codes[name].append(task_tick_codes - 1)
+            task_codes[name].append(task_tick_codes)
             task_purity[name].append(task_tick_purity)
         subj.append(np.full(len(kept), s.subject, dtype=object))
         sess.append(np.full(len(kept), i, dtype=np.int32))
@@ -314,8 +358,8 @@ def make_multiscale_windows(
     n = sum(len(c) for c in codes)
     if n == 0:
         raise ValueError(f"No tick of {dataset.name} has complete, labelled windows at scales {plan.names}")
-    logger.debug("{}: {} ticks every {}s, windows {} ({}-aligned)", dataset.name, n, every, plan.names, align)
-    stacked = [np.ascontiguousarray(np.concatenate(x, axis=0), dtype=np.float32) for x in Xs]
+    logger.debug("{}: {} ticks every {}s, windows {} ({}-anchored)", dataset.name, n, every, plan.names, anchor)
+    stacked = _cut(dataset, plan, kept_ticks, binary, pad)
     tasks = {
         name: Track(y=_names(classes, np.concatenate(task_codes[name])), purity=np.concatenate(task_purity[name]),
                     classes=classes)

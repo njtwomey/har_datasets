@@ -59,7 +59,8 @@ class TemporalFeatures(PerChannelFeatures):
     """Per-channel order-dependent features; rates are per second and slopes per second.
 
     Args:
-        fs: Sampling rate in Hz (1 gives per-sample units).
+        fs: Sampling rate of the windows in Hz (required; feature specs and evaluations pass the windows' rate).
+            ``fs=1`` gives per-sample units.
         features: Names from :data:`TEMPORAL_FEATURES`; all by default.
         channel_names: Optional channel names used in :meth:`get_feature_names_out`.
 
@@ -71,7 +72,7 @@ class TemporalFeatures(PerChannelFeatures):
     """
 
     def __init__(
-        self, fs: float = 1.0, features: Sequence[str] | None = None, channel_names: Sequence[str] | None = None
+        self, *, fs: float, features: Sequence[str] | None = None, channel_names: Sequence[str] | None = None
     ) -> None:
         self.fs = fs
         self.features = features

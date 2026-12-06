@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
@@ -15,8 +16,11 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from numpy.typing import NDArray
 
+from har_datasets.core.activities import activity_group
 from har_datasets.core.info import ChannelSpec, DatasetInfo
-from har_datasets.core.vocabulary import activity_group
+from har_datasets.core.io import atomic_write, write_text
+from har_datasets.core.selectors import check_names, is_modality, is_placement, is_site
+from har_datasets.core.vocabulary import register_vocabulary, used_vocabulary
 
 if TYPE_CHECKING:
     from har_datasets.core.windows import Windows
@@ -27,8 +31,48 @@ UNLABELLED = -1
 ACTIVITY = "activity"
 #: what a task name looks like (it also names a column of :meth:`HARDataset.to_frame`)
 TASK_NAME = re.compile(r"[a-z][a-z0-9_]*")
+#: the parts of a channel name a selection can match, and how messages name several of them
+PLURALS = {"placement": "placements", "site": "sites", "modality": "modalities", "axis": "axes"}
+#: columns :meth:`HARDataset.to_frame` always has, so no task may be named after them
+RESERVED_COLUMNS = frozenset({"subject", "session", "time"})
 #: :meth:`HARDataset.save` writes whole sessions into row groups of about this many rows, one row group at a time
 ROW_GROUP_ROWS = 2**20
+
+
+def _frozen(a: np.ndarray) -> np.ndarray:
+    """``a`` as a read-only array: itself if it already is one, else a read-only view (the caller's array is kept)."""
+    if a.flags.writeable:
+        a = a.view()
+        a.flags.writeable = False
+    return a
+
+
+def _codes(a: object, what: str) -> np.ndarray:
+    """Label codes as int16 (any integer dtype is accepted if its values fit)."""
+    arr = np.asarray(a)
+    if arr.dtype == np.int16:
+        return arr
+    if not np.issubdtype(arr.dtype, np.integer):
+        raise TypeError(f"{what} must be integer class codes, got dtype {arr.dtype}")
+    if arr.size and (arr.min() < np.iinfo(np.int16).min or arr.max() > np.iinfo(np.int16).max):
+        raise ValueError(f"{what} codes do not fit in int16")
+    return arr.astype(np.int16)
+
+
+def _check_codes(codes: np.ndarray, n_classes: int, what: str) -> None:
+    """Codes must be -1 (unlabelled) or index one of ``n_classes`` classes."""
+    if codes.size and (int(codes.min()) < UNLABELLED or int(codes.max()) >= n_classes):
+        raise ValueError(
+            f"{what} codes span {int(codes.min())}..{int(codes.max())}, but only -1 (unlabelled) and "
+            f"0..{n_classes - 1} ({n_classes} classes) are valid"
+        )
+
+
+def _unique(names: Sequence[str], what: str) -> None:
+    """Reject repeated names."""
+    if len(set(names)) != len(names):
+        dupes = sorted({n for n in names if list(names).count(n) > 1})
+        raise ValueError(f"Duplicate {what}: {dupes}")
 
 
 @dataclass(frozen=True, eq=False)
@@ -38,6 +82,9 @@ class Session:
     ``data`` is ``(n_samples, n_channels)`` float32; ``labels`` is ``(n_samples,)`` int16 codes into the
     owning dataset's ``classes`` with ``-1`` for unlabelled samples. ``tasks`` holds the labels of the dataset's
     other tasks (e.g. the room, next to the activity) in the same form, coded by the dataset's ``tasks[name]``.
+
+    The arrays are read-only (other data is converted: float data to float32, integer codes to int16), so results can
+    share them, and a cached result cannot be changed by editing another in place: copy an array to change it.
     """
 
     subject: str
@@ -49,13 +96,19 @@ class Session:
     tasks: Mapping[str, np.ndarray] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if self.data.ndim != 2:
-            raise ValueError(f"Session data must be 2D, got {self.data.shape}")
-        if self.labels.shape != (self.data.shape[0],):
-            raise ValueError(f"labels {self.labels.shape} do not match data {self.data.shape}")
-        for name, codes in self.tasks.items():
-            if codes.shape != (self.data.shape[0],):
-                raise ValueError(f"{name} labels {codes.shape} do not match data {self.data.shape}")
+        data = _frozen(np.asarray(self.data, dtype=np.float32))
+        if data.ndim != 2:
+            raise ValueError(f"Session data must be 2D, got {data.shape}")
+        labels = _frozen(_codes(self.labels, "labels"))
+        if labels.shape != (data.shape[0],):
+            raise ValueError(f"labels {labels.shape} do not match data {data.shape}")
+        tasks = {name: _frozen(_codes(codes, f"{name} labels")) for name, codes in self.tasks.items()}
+        for name, codes in tasks.items():
+            if codes.shape != (data.shape[0],):
+                raise ValueError(f"{name} labels {codes.shape} do not match data {data.shape}")
+        object.__setattr__(self, "data", data)
+        object.__setattr__(self, "labels", labels)
+        object.__setattr__(self, "tasks", tasks)
 
     def __len__(self) -> int:
         return int(self.data.shape[0])
@@ -76,6 +129,9 @@ class HARDataset:
     subject is in (``tasks``). One task is the target (``target``, the activity unless :meth:`task` chose
     another): its classes are ``classes`` and its labels ``Session.labels``, and it is what relabelling,
     summaries, plots and windowing use. The others ride along, cut and resampled with the sessions.
+
+    Construction checks the invariants: ``fs > 0``, unique channel names and classes, every session's data has one
+    column per channel, and every label code is -1 (unlabelled) or one of the task's classes.
     """
 
     name: str
@@ -90,20 +146,50 @@ class HARDataset:
     tasks: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     #: the task ``classes`` and ``Session.labels`` belong to
     target: str = ACTIVITY
-    #: provenance hash (see :mod:`har_datasets.core.cache`); not copied by ``dataclasses.replace``, so any
+    #: provenance hash (see :mod:`har_datasets.core.fingerprint`); not copied by ``dataclasses.replace``, so any
     #: transformation that is not a declarative step yields an un-fingerprinted (never cached) dataset
     fingerprint: str | None = field(default=None, init=False, compare=False, repr=False)
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "channels", tuple(self.channels))
+        object.__setattr__(self, "classes", tuple(self.classes))
+        object.__setattr__(self, "sessions", tuple(self.sessions))
+        object.__setattr__(self, "tasks", {k: tuple(v) for k, v in self.tasks.items()})
+        if not (math.isfinite(self.fs) and self.fs > 0):
+            raise ValueError(f"The sampling rate must be positive, got fs={self.fs}")
+        _unique([c.name for c in self.channels], "channels")
+        _unique(self.classes, "classes")
         for name in (self.target, *self.tasks):
             if not TASK_NAME.fullmatch(name):
                 raise ValueError(f"Invalid task name {name!r}: use lower-case letters, digits and _, e.g. 'location'")
+            if name in RESERVED_COLUMNS:
+                raise ValueError(f"Invalid task name {name!r}: {sorted(RESERVED_COLUMNS)} are reserved column names")
         if self.target in self.tasks:
             raise ValueError(f"Task {self.target!r} is the target, so it cannot also be one of the other tasks")
+        for name, classes in self.tasks.items():
+            _unique(classes, f"classes of task {name!r}")
         names = set(self.tasks)
+        n_channels = len(self.channels)
         for s in self.sessions:
             if set(s.tasks) != names:
                 raise ValueError(f"A session of {s.subject} has tasks {sorted(s.tasks)}, expected {sorted(names)}")
+            if s.data.shape[1] != n_channels:
+                raise ValueError(
+                    f"A session of {s.subject} has {s.data.shape[1]} data columns for {n_channels} channels"
+                )
+            _check_codes(s.labels, len(self.classes), f"{self.target} label")
+            for name, codes in s.tasks.items():
+                _check_codes(codes, len(self.tasks[name]), f"{name} label")
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Pickle with the registered modalities and sites the channels use (so worker processes know them)."""
+        return {**self.__dict__, "__vocabulary__": _vocabulary(self.channels)}
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Register the vocabulary the dataset carries, then restore it."""
+        state = dict(state)
+        register_vocabulary(state.pop("__vocabulary__", None))
+        self.__dict__.update(state)
 
     def with_fingerprint(self, fingerprint: str | None) -> HARDataset:
         """A shallow copy carrying ``fingerprint`` (arrays are shared, not copied)."""
@@ -201,21 +287,41 @@ class HARDataset:
         modalities: Iterable[str] | None = None,
         axes: Iterable[str] | None = None,
     ) -> HARDataset:
-        """Keep a subset of channels, by explicit name and/or placement / site / modality / axis."""
+        """Keep a subset of channels, by explicit name and/or placement / site / modality / axis (combined with AND).
+
+        A placement, site or modality that is not in the vocabulary (a typo) raises; one this dataset lacks is
+        ignored with a warning (see :mod:`har_datasets.core.selectors`). Explicit channel names must exist.
+
+        Returns:
+            The dataset with those channels, in the order given by ``channels`` (else the stored order); the dataset
+            itself when every channel is kept in order.
+
+        Raises:
+            KeyError: If a named channel does not exist.
+            ValueError: If a name is repeated or unknown, or nothing matches.
+        """
         keep = list(range(len(self.channels)))
         if channels is not None:
             channels = list(channels)
             missing = sorted(set(channels) - set(self.channel_names))
             if missing:
                 raise KeyError(f"Unknown channels {missing}")
-            keep = [self.channel_names.index(c) for c in channels]
+            _unique(channels, "channels in the selection")
+            index = {c: i for i, c in enumerate(self.channel_names)}
+            keep = [index[c] for c in channels]
+        known = {"placement": is_placement, "site": is_site, "modality": is_modality, "axis": None}
         for attr, values in (("placement", placements), ("site", sites), ("modality", modalities), ("axis", axes)):
             if values is not None:
                 wanted = {values} if isinstance(values, str) else set(values)
+                present = {getattr(c, attr) for c in self.channels}
+                where = f"select on {self.name}"
+                check_names(PLURALS[attr], sorted(wanted), present, known=known[attr], where=where)
                 keep = [i for i in keep if getattr(self.channels[i], attr) in wanted]
         if not keep:
             raise ValueError(f"Selection matched no channels of {self.name} (available: {self.channel_names})")
-        sessions = tuple(replace(s, data=np.ascontiguousarray(s.data[:, keep])) for s in self.sessions)
+        if keep == list(range(len(self.channels))):
+            return self
+        sessions = tuple(replace(s, data=np.take(s.data, keep, axis=1)) for s in self.sessions)
         return replace(self, channels=tuple(self.channels[i] for i in keep), sessions=sessions)
 
     def filter(
@@ -249,11 +355,20 @@ class HARDataset:
             ds = ds.relabel({c: (c if c in classes else None) for c in ds.classes})
         return ds
 
-    def relabel(self, mapping: Mapping[str, str | None] | Callable[[str], str | None] | str) -> HARDataset:
+    def relabel(
+        self,
+        mapping: Mapping[str, str | None] | Callable[[str], str | None] | str,
+        *,
+        unlabelled: str | None = None,
+    ) -> HARDataset:
         """Map the target's classes (the activity, unless :meth:`task` chose another) to others (``None``: unlabelled).
 
         ``mapping`` may be a dict (classes missing from it are kept), a callable, or ``"coarse"`` to map
-        every canonical activity to its coarse group (see :mod:`har_datasets.core.vocabulary`).
+        every canonical activity to its coarse group (see :mod:`har_datasets.core.activities`).
+
+        ``unlabelled`` gives the samples that had no label a class of their own, such as ``"null"`` for the time
+        between Opportunity's gestures, so that a model learns to say "none of them". Samples that ``mapping`` sends to
+        ``None`` stay unlabelled.
         """
         if isinstance(mapping, str):
             if mapping != "coarse":
@@ -267,8 +382,9 @@ class HARDataset:
             table = mapping
             fn = lambda c: table.get(c, c)  # noqa: E731
         targets = [fn(c) for c in self.classes]
-        new_classes = tuple(sorted({t for t in targets if t is not None}))
-        lut = np.array([UNLABELLED, *[UNLABELLED if t is None else new_classes.index(t) for t in targets]])
+        new_classes = tuple(sorted({t for t in (*targets, unlabelled) if t is not None}))
+        before = UNLABELLED if unlabelled is None else new_classes.index(unlabelled)
+        lut = np.array([before, *[UNLABELLED if t is None else new_classes.index(t) for t in targets]])
         sessions = tuple(replace(s, labels=lut[s.labels.astype(np.int64) + 1].astype(np.int16)) for s in self.sessions)
         return replace(self, classes=new_classes, sessions=sessions)
 
@@ -313,8 +429,17 @@ class HARDataset:
         """Long format: one row per sample with ``subject, session, time, activity`` and one column per channel.
 
         The label column is named after the target (``activity``), and every other task has a column of its own
-        right after it.
+        right after it, then every session metadata key.
+
+        Raises:
+            ValueError: If a session metadata key is also the name of a task, a channel or a reserved column.
         """
+        taken = {*RESERVED_COLUMNS, *self.task_names, *self.channel_names}
+        clashes = sorted({k for s in self.sessions for k in s.meta if k in taken})
+        if clashes:
+            raise ValueError(
+                f"Session metadata {clashes} would share a column with a task, a channel or {sorted(RESERVED_COLUMNS)}"
+            )
         frames = []
         cats = pd.CategoricalDtype(list(self.classes))
         task_cats = {k: pd.CategoricalDtype(list(v)) for k, v in self.tasks.items()}
@@ -335,9 +460,14 @@ class HARDataset:
         """Write ``data.parquet`` (long format, zstd) and ``dataset.json`` (metadata) into ``directory``.
 
         The table has columns ``subject`` (string), ``session`` (int32), ``label`` (int16), a ``label:<task>``
-        (int16) for every other task, and one float32 column per channel. It is written a few sessions (one row
-        group) at a time, so saving needs little memory beyond the dataset itself. A dataset with only the activity
-        is stored exactly as before tasks existed.
+        (int16) for every other task, and one float32 column per channel (byte-stream-split encoded, which
+        compresses sensor data well). It is written a few sessions (one row group) at a time, so saving needs little
+        memory beyond the dataset itself. A dataset with only the activity is stored exactly as before tasks existed.
+
+        Each file is written in one piece (see :mod:`har_datasets.core.io`), the table first and ``dataset.json``
+        last, so a reader never sees half a file; ``dataset.json`` records the number of samples, which
+        :meth:`load` checks against the table. Registered modalities and sites the channels use are recorded too, and
+        registered again by :meth:`load`.
         """
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
@@ -350,13 +480,20 @@ class HARDataset:
                 *((name, pa.float32()) for name in self.channel_names),
             ]
         )
-        tmp = directory / "data.parquet.tmp"
-        with pq.ParquetWriter(tmp, schema, compression="zstd") as writer:
+        with (
+            atomic_write(directory / "data.parquet") as f,
+            pq.ParquetWriter(
+                f,
+                schema,
+                compression="zstd",
+                use_dictionary=["subject"],
+                use_byte_stream_split=list(self.channel_names),
+            ) as writer,
+        ):
             for batch in _row_groups(self.sessions, ROW_GROUP_ROWS):
                 table = _sessions_table(batch, self.sessions, schema, list(self.tasks))
                 writer.write_table(table, row_group_size=ROW_GROUP_ROWS)
-        tmp.replace(directory / "data.parquet")
-        meta = {
+        meta: dict[str, Any] = {
             "format_version": FORMAT_VERSION,
             "name": self.name,
             "fs": self.fs,
@@ -366,12 +503,16 @@ class HARDataset:
             "session_meta": [dict(s.meta) for s in self.sessions],
             "info": self.info.model_dump(mode="json") if self.info else None,
             "fingerprint": self.fingerprint,
+            "n_samples": self.n_samples,
         }
         if self.tasks:
             meta["tasks"] = {k: list(v) for k, v in self.tasks.items()}
         if self.target != ACTIVITY:
             meta["target"] = self.target
-        (directory / "dataset.json").write_text(json.dumps(meta, indent=2))
+        vocabulary = _vocabulary(self.channels)
+        if vocabulary:
+            meta["vocabulary"] = vocabulary
+        write_text(directory / "dataset.json", json.dumps(meta, indent=2))
         return directory
 
     @classmethod
@@ -379,16 +520,23 @@ class HARDataset:
         """Read a dataset written by :meth:`save`.
 
         Columns are read one at a time straight into a single ``(n_samples, n_channels)`` float32 array (the
-        sessions are views of it), so peak memory is close to the size of the data itself.
+        sessions are views of it), so peak memory is close to the size of the data itself. Registered modalities and
+        sites recorded by :meth:`save` are registered first.
+
+        Raises:
+            ValueError: If the format is unknown, or the table does not hold the number of samples recorded.
         """
         directory = Path(directory)
         meta = json.loads((directory / "dataset.json").read_text())
         if meta["format_version"] != FORMAT_VERSION:
             raise ValueError(f"Unsupported format version {meta['format_version']} in {directory}")
+        register_vocabulary(meta.get("vocabulary"))
         channels = tuple(ChannelSpec(**c) for c in meta["channels"])
         with pq.ParquetFile(directory / "data.parquet", read_dictionary=["subject"]) as pf:
             session = _read_column(pf, "session")
             n = len(session)
+            if "n_samples" in meta and n != meta["n_samples"]:
+                raise ValueError(f"{directory} holds {n} samples, but its dataset.json says {meta['n_samples']}")
             bounds = np.flatnonzero(np.diff(session)) + 1
             starts = np.r_[0, bounds] if n else np.zeros(0, dtype=np.int64)
             ends = np.r_[bounds, n] if n else np.zeros(0, dtype=np.int64)
@@ -424,18 +572,34 @@ class HARDataset:
 def concat(datasets: Sequence[HARDataset], name: str | None = None, prefix_subjects: bool = True) -> HARDataset:
     """Stack datasets with identical ``fs`` and channel names. Classes are unioned.
 
-    Subjects are prefixed with ``<dataset>:`` so they stay distinct. Every task of any dataset is kept (with the
-    union of its classes); sessions of a dataset without that task are unlabelled for it.
+    Subjects are prefixed with ``<dataset>:`` so they stay distinct (``prefix_subjects=False`` keeps the ids, and
+    then refuses ids that occur in more than one dataset: they would merge different people). Every task of any
+    dataset is kept (with the union of its classes); sessions of a dataset without that task are unlabelled for it.
+    Predefined splits are kept, merged by name (the test subjects of every dataset with that split).
 
     Raises:
-        ValueError: If the datasets differ in sampling rate, channels or target task.
+        ValueError: If there is nothing to stack, the datasets differ in sampling rate, channels or target task, or
+            unprefixed subject ids collide.
     """
+    if not datasets:
+        raise ValueError("Nothing to concatenate")
     first = datasets[0]
     for d in datasets[1:]:
         if d.fs != first.fs or d.channel_names != first.channel_names:
             raise ValueError("concat needs identical fs and channel names; use har_datasets.harmonise first")
         if d.target != first.target:
             raise ValueError(f"concat needs the same target task, got {first.target!r} and {d.target!r}")
+    if not prefix_subjects:
+        owners: dict[str, set[int]] = {}
+        for i, d in enumerate(datasets):
+            for subject in d.subjects:
+                owners.setdefault(subject, set()).add(i)
+        shared = sorted((s for s, o in owners.items() if len(o) > 1), key=_natural_key)
+        if shared:
+            raise ValueError(
+                f"Subjects {shared} occur in several datasets: with prefix_subjects=False they would be merged into "
+                "one person each; keep the prefixes, or rename the subjects first"
+            )
     classes = tuple(sorted({c for d in datasets for c in d.classes}))
     names = list(dict.fromkeys(k for d in datasets for k in d.tasks))
     tasks = {k: tuple(sorted({c for d in datasets for c in d.tasks.get(k, ())})) for k in names}
@@ -450,15 +614,26 @@ def concat(datasets: Sequence[HARDataset], name: str | None = None, prefix_subje
                 for k in names
             }
             sessions.append(replace(s, subject=subject, labels=lut[s.labels.astype(np.int64) + 1], tasks=codes))
+    splits: dict[str, list[str]] = {}
+    for d in datasets:
+        for split, held_out in d.splits.items():
+            splits.setdefault(split, []).extend(f"{d.name}:{s}" if prefix_subjects else s for s in held_out)
     return HARDataset(
         name=name or "+".join(d.name for d in datasets),
         fs=first.fs,
         channels=first.channels,
         classes=classes,
         sessions=tuple(sessions),
+        splits={k: tuple(dict.fromkeys(v)) for k, v in splits.items()},
         tasks=tasks,
         target=first.target,
     )
+
+
+def _vocabulary(channels: Iterable[ChannelSpec]) -> dict[str, list[dict[str, str | bool]]]:
+    """The registered modalities and sites the channels use (see :func:`.used_vocabulary`)."""
+    channels = list(channels)
+    return used_vocabulary([c.modality for c in channels], [c.placement for c in channels])
 
 
 def _recode(old: Sequence[str], new: Sequence[str]) -> np.ndarray:

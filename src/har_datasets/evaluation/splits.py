@@ -12,9 +12,10 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Mapping
 from pathlib import Path
+from typing import Self
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from har_datasets.core.dataset import HARDataset
 from har_datasets.core.types import Split
@@ -49,6 +50,23 @@ class Folds(BaseModel):
 
     strategy: str = Field(description="How the folds were made (e.g. kfold-5); informative only")
     test: list[list[str]] = Field(min_length=1, description="Held-out subjects of each fold")
+
+    @model_validator(mode="after")
+    def _disjoint(self) -> Self:
+        """Every fold tests at least one subject, and no subject is tested in two folds (or twice in one)."""
+        seen: dict[str, int] = {}
+        for i, subjects in enumerate(self.test):
+            if not subjects:
+                raise ValueError(f"Fold {i} has no test subjects")
+            for s in subjects:
+                if s in seen:
+                    where = f"twice in fold {i}" if seen[s] == i else f"in folds {seen[s]} and {i}"
+                    raise ValueError(
+                        f"Subject {s!r} is tested {where}: subject-wise folds test every subject in one fold at most "
+                        "(for other splits, pass explicit (train, test) index pairs as strategy=)"
+                    )
+                seen[s] = i
+        return self
 
     @classmethod
     def make(
@@ -104,8 +122,18 @@ class Folds(BaseModel):
 
     @classmethod
     def from_report(cls, report: EvaluationReport) -> Folds:
-        """The folds an evaluation report was made with (to evaluate something else on exactly the same folds)."""
+        """The folds an evaluation report was made with (to evaluate something else on exactly the same folds).
+
+        Raises:
+            ValueError: If the evaluation's folds were not subject-wise (explicit index splits that test a subject in
+                several folds).
+        """
         return cls(strategy=report.strategy, test=[list(f.test_subjects) for f in report.folds])
+
+    def untested(self, windows: Windows) -> list[str]:
+        """The subjects of ``windows`` that no fold tests (sorted)."""
+        tested = {s for subjects in self.test for s in subjects}
+        return sorted(set(np.unique(windows.subjects).astype(str).tolist()) - tested)
 
     def indexed_splits(self, windows: Windows) -> list[tuple[int, Split]]:
         """``(fold number, (train_idx, test_idx))`` for every fold that has test windows.

@@ -7,6 +7,7 @@ from typing import Literal
 
 import numpy as np
 
+from har_datasets.core.channels import split_channel
 from har_datasets.core.types import FloatArray
 from har_datasets.features.base import WindowFeatures
 
@@ -31,7 +32,7 @@ class CorrelationFeatures(WindowFeatures):
             return pairs
         if self.channel_names is None:
             raise ValueError("scope='sensor' requires channel_names")
-        sensor = [name.rsplit(".", 1)[0] for name in self.channel_names]
+        sensor = [split_channel(name)[0] for name in self.channel_names]
         return [(i, j) for i, j in pairs if sensor[i] == sensor[j]]
 
     def _compute(self, X: FloatArray) -> FloatArray:

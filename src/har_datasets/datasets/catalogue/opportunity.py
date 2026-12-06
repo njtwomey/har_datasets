@@ -1,27 +1,27 @@
 """OPPORTUNITY Activity Recognition (Roggen et al., 2010; Chavarriaga et al., 2013).
 
-The raw files carry several label tracks; this module registers one dataset per track used here, both
-built from the same download and the same body-worn channels:
+The raw files carry seven label tracks over the same recordings. The activity is the modes of locomotion (stand,
+walk, sit, lie); the other six are tasks of the same dataset (see :meth:`HARDataset.task`):
 
-* ``opportunity``: modes of locomotion (stand, walk, sit, lie).
-* ``opportunity_gestures``: the 17 mid-level gestures of the 2011 challenge (open/close doors, fridge,
-  dishwasher and drawers, clean table, drink from cup, toggle switch).
+* ``gestures``: the 17 mid-level gestures of the 2011 challenge (open/close doors, fridge, dishwasher and
+  drawers, clean table, drink from cup, toggle switch), so ``hd.load("opportunity").task("gestures")``;
+* ``high_level``: the 5 high-level activities (relaxing, coffee time, early morning, cleanup, sandwich time);
+* ``left_arm_action``, ``left_arm_object``, ``right_arm_action``, ``right_arm_object``: the low-level action of
+  each arm and the object it handles.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterator
-from itertools import pairwise
 from pathlib import Path
-from typing import ClassVar
 
 import numpy as np
 import pandas as pd
 
-from har_datasets.core.config import raw_dir
 from har_datasets.core.info import ChannelSpec, DatasetInfo, RemoteFile, imu
 from har_datasets.core.vocabulary import GRAVITY
 from har_datasets.datasets.base import DatasetBuilder, RawSession
+from har_datasets.datasets.catalogue._signal import fill_gaps, segments
 from har_datasets.datasets.registry import register
 from har_datasets.logging import logger
 
@@ -46,8 +46,17 @@ _ACCS = (
     ("knee_right", 1),  # RKN^ (just above the right knee)
     ("wrist_left", 31),  # LWR
 )
+#: 0-based column of the activity track (Locomotion; column_names.txt numbers it 244)
 _LOCOMOTION_COL = 243
-_GESTURE_COL = 249
+#: 0-based columns of the other label tracks, by task name (column_names.txt: 245-250)
+_TASK_COLS = {
+    "gestures": 249,  # ML_Both_Arms
+    "high_level": 244,  # HL_Activity
+    "left_arm_action": 245,  # LL_Left_Arm
+    "left_arm_object": 246,  # LL_Left_Arm_Object
+    "right_arm_action": 247,  # LL_Right_Arm
+    "right_arm_object": 248,  # LL_Right_Arm_Object
+}
 
 _IMU_MG = 9.8 / 1000  # IMU and shoe acc are stored as round(m/s^2 / 9.8 * 1000)
 _ACC_MG = GRAVITY / 1000  # wireless accelerometers are stored in milli-g
@@ -149,77 +158,53 @@ _NOTES = (
 )
 
 
-def _runs(mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Start (inclusive) and end (exclusive) indices of the True runs in ``mask``."""
-    d = np.diff(np.concatenate(([0], mask.astype(np.int8), [0])))
-    return np.flatnonzero(d == 1), np.flatnonzero(d == -1)
+#: low-level actions (label_legend.txt; the left arm adds 200, the right arm 400). The legend's left-arm stir (202)
+#: and spread (211) never occur, so they are left out.
+_ACTIONS = {
+    1: "unlock",
+    2: "stir",
+    3: "lock",
+    4: "close",
+    5: "reach",
+    6: "open",
+    7: "sip",
+    8: "clean",
+    9: "bite",
+    10: "cut",
+    11: "spread",
+    12: "release",
+    13: "move",
+}
+_UNUSED_LEFT_ACTIONS = frozenset({2, 11})
+#: objects the arms handle (label_legend.txt; the left arm adds 300, the right arm 500)
+_OBJECTS = {
+    1: "bottle",
+    2: "salami",
+    3: "bread",
+    4: "sugar",
+    5: "dishwasher",
+    6: "switch",
+    7: "milk",
+    8: "drawer_lower",
+    9: "spoon",
+    10: "knife_cheese",
+    11: "drawer_middle",
+    12: "table",
+    13: "glass",
+    14: "cheese",
+    15: "chair",
+    16: "door_1",
+    17: "door_2",
+    18: "plate",
+    19: "drawer_top",
+    20: "fridge",
+    21: "cup",
+    22: "knife_salami",
+    23: "lazy_chair",
+}
 
-
-def _fill(x: np.ndarray) -> np.ndarray:
-    """Linearly interpolate NaNs column by column (the segment edges are already valid)."""
-    x = x.copy()
-    idx = np.arange(len(x))
-    for j in range(x.shape[1]):
-        bad = np.isnan(x[:, j])
-        if bad.any():
-            x[bad, j] = np.interp(idx[bad], idx[~bad], x[~bad, j])
-    return x
-
-
-def _segments(t: np.ndarray, data: np.ndarray) -> list[tuple[int, int]]:
-    """[start, stop) ranges free of time gaps over 1 s and of NaN runs over 1 s in any channel."""
-    n = len(data)
-    nan = np.isnan(data)
-    keep = np.ones(n, dtype=bool)
-    for col in nan.T:
-        for s, e in zip(*_runs(col), strict=True):
-            if e - s > _MAX_GAP:
-                keep[s:e] = False
-    breaks = np.zeros(n, dtype=bool)
-    dt = np.diff(t)
-    breaks[1:] = (dt > 1000.0) | (dt <= 0)
-    segs = []
-    for s, e in zip(*_runs(keep), strict=True):
-        cuts = [s, *(np.flatnonzero(breaks[s + 1 : e]) + s + 1).tolist(), e]
-        for a, b in pairwise(cuts):
-            ok = np.flatnonzero(~nan[a:b].any(axis=1))  # trim edges with any missing channel
-            if len(ok) and ok[-1] - ok[0] + 1 >= _MIN_LEN:
-                segs.append((a + int(ok[0]), a + int(ok[-1]) + 1))
-    return segs
-
-
-def _info(name: str, title: str, labels: dict[str, str | None], notes: str) -> DatasetInfo:
-    return DatasetInfo(
-        name=name,
-        title=title,
-        authors="Roggen et al.; Chavarriaga et al.",
-        year=2010,
-        homepage="https://archive.ics.uci.edu/dataset/226/opportunity+activity+recognition",
-        paper="https://doi.org/10.1109/INSS.2010.5573462",
-        citation=_CITATION,
-        license="CC BY 4.0",
-        fs=FS,
-        n_subjects=4,
-        channels=CHANNELS,
-        labels=labels,
-        files=_FILES,
-        description=_DESCRIPTION,
-        notes=notes + " " + _NOTES,
-    )
-
-
-INFO = _info(
-    "opportunity",
-    "OPPORTUNITY Activity Recognition (modes of locomotion)",
-    {"0": None, "1": "standing", "2": "walking", "4": "sitting", "5": "lying"},
-    "Label track: Locomotion (column 244); 0 (no locomotion label) is unlabelled. Lie occurs only in the ADL "
-    "runs (lying on the deckchair).",
-)
-
-INFO_GESTURES = _info(
-    "opportunity_gestures",
-    "OPPORTUNITY Activity Recognition (mid-level gestures)",
-    {
+_TASKS: dict[str, dict[str, str | None]] = {
+    "gestures": {
         "0": None,
         "406516": "open_door_1",
         "406517": "open_door_2",
@@ -239,64 +224,97 @@ INFO_GESTURES = _info(
         "407521": "drinking",
         "405506": "toggle_switch",
     },
-    "Label track: ML_Both_Arms (column 250), derived automatically from the low-level left/right-arm "
-    "actions; 0 (null class, about 3/4 of the time) is unlabelled. Drawers 1/2/3 are the top/middle/lower "
-    "drawers; 'Drink from Cup' maps to drinking. The challenge scores this 17-class task with the null class "
-    "included as an 18th class; here null samples are unlabelled, so windowing drops them unless the caller "
-    "keeps unlabelled windows.",
+    "high_level": {
+        "0": None,
+        "101": "relaxing",
+        "102": "coffee_time",
+        "103": "early_morning",
+        "104": "cleanup",
+        "105": "sandwich_time",
+    },
+    "left_arm_action": {
+        "0": None,
+        **{str(200 + k): v for k, v in _ACTIONS.items() if k not in _UNUSED_LEFT_ACTIONS},
+    },
+    "left_arm_object": {"0": None, **{str(300 + k): v for k, v in _OBJECTS.items()}},
+    "right_arm_action": {"0": None, **{str(400 + k): v for k, v in _ACTIONS.items()}},
+    "right_arm_object": {"0": None, **{str(500 + k): v for k, v in _OBJECTS.items()}},
+}
+
+INFO = DatasetInfo(
+    name="opportunity",
+    title="OPPORTUNITY Activity Recognition",
+    authors="Roggen et al.; Chavarriaga et al.",
+    year=2010,
+    homepage="https://archive.ics.uci.edu/dataset/226/opportunity+activity+recognition",
+    paper="https://doi.org/10.1109/INSS.2010.5573462",
+    citation=_CITATION,
+    license="CC BY 4.0",
+    fs=FS,
+    n_subjects=4,
+    channels=CHANNELS,
+    labels={"0": None, "1": "standing", "2": "walking", "4": "sitting", "5": "lying"},
+    tasks=_TASKS,
+    files=_FILES,
+    description=_DESCRIPTION,
+    notes=(
+        "Label tracks: the activity is Locomotion (column 244); 0 (no locomotion label) is unlabelled, and Lie "
+        "occurs only in the ADL runs (lying on the deckchair). The other six tracks are tasks "
+        "(``ds.task(name)`` makes one the target); in each, 0 is unlabelled. 'gestures' is ML_Both_Arms (column "
+        "250), the 17 mid-level gestures, derived automatically from the low-level left/right-arm actions; the null "
+        "class is about 3/4 of the time. Drawers 1/2/3 are the top/middle/lower drawers; 'Drink from Cup' maps to "
+        "drinking. The challenge scores this 17-class task with the null class included as an 18th class; here null "
+        "samples are unlabelled, so windowing drops them unless the caller keeps unlabelled windows. 'high_level' "
+        "is HL_Activity (column 245: relaxing, coffee_time, early_morning, cleanup, sandwich_time). "
+        "'left_arm_action' and 'left_arm_object' are LL_Left_Arm and LL_Left_Arm_Object (columns 246-247), "
+        "'right_arm_action' and 'right_arm_object' are LL_Right_Arm and LL_Right_Arm_Object (columns 248-249): "
+        "the low-level action of each arm (unlock, lock, close, reach, open, sip, clean, bite, cut, release, move, "
+        "and for the right arm also stir and spread, which the left arm never does) and the object it handles "
+        "(label_legend.txt; Drawer1/2/3 are drawer_top/middle/lower). " + _NOTES
+    ),
 )
 
 
-class _OpportunityBuilder(DatasetBuilder):
-    """Shared OPPORTUNITY conversion; subclasses pick the label track."""
+@register
+class Opportunity(DatasetBuilder):
+    """OPPORTUNITY: modes of locomotion as the activity; gestures, high-level activities and arm tracks as tasks."""
 
-    #: 0-based column of the label track
-    label_col: ClassVar[int]
-
-    @property
-    def raw_dir(self) -> Path:
-        """Both label tracks share one download, stored under ``raw/opportunity``."""
-        return raw_dir("opportunity", self.home)
+    info = INFO
+    #: 2: the other label tracks as tasks (opportunity_gestures was a second dataset for the gestures)
+    version = "2"
 
     def generate_sessions(self, root: Path) -> Iterator[RawSession]:
         """Yield the gap-free fragments of every subject/run file under ``root``."""
         files = sorted(root.rglob("S[0-9]-*.dat"))
         if not files:
-            raise FileNotFoundError(f"{self.name}: no S<n>-<run>.dat files under {root}")
+            raise FileNotFoundError(f"opportunity: no S<n>-<run>.dat files under {root}")
         scale = np.asarray(_SCALE)
+        label_cols = [_LOCOMOTION_COL, *_TASK_COLS.values()]
+        usecols = sorted({0, *label_cols, *_COLS})
         for f in files:
             subject, run = f.stem.split("-")
-            df = pd.read_csv(f, sep=" ", header=None, engine="c", usecols=[0, self.label_col, *_COLS])
+            df = pd.read_csv(f, sep=" ", header=None, engine="pyarrow", usecols=usecols)
+            df.columns = usecols  # the pyarrow engine numbers the columns 0, 1, ... in the order of usecols
             t = df[0].to_numpy(np.float64)
-            raw_labels = df[self.label_col].to_numpy(np.float64)
+            raw_labels = df[label_cols].to_numpy(np.float64)
             data = df[list(_COLS)].to_numpy(np.float64) * scale
             del df
             if np.isnan(raw_labels).any():
-                raise ValueError(f"{self.name}: {f.name} has missing labels")
+                raise ValueError(f"opportunity: {f.name} has missing labels")
             labels = raw_labels.astype(np.int64)
-            segs = _segments(t, data)
+            breaks = np.zeros(len(t), dtype=bool)
+            dt = np.diff(t)
+            breaks[1:] = (dt > 1000.0) | (dt <= 0)  # ms
+            # NaN runs over 1 s in any channel split a file; fragments are trimmed to rows where every channel is valid
+            segs = segments(np.isnan(data), breaks, max_run=_MAX_GAP, min_len=_MIN_LEN)
             kept = sum(e - s for s, e in segs)
-            logger.debug("{}: {} -> {} parts, {:.1%} of samples kept", self.name, f.name, len(segs), kept / len(t))
+            logger.debug("opportunity: {} -> {} parts, {:.1%} of samples kept", f.name, len(segs), kept / len(t))
             for part, (s, e) in enumerate(segs):
                 yield RawSession(
                     subject=subject,
-                    data=_fill(data[s:e]),
-                    labels=labels[s:e],
+                    data=fill_gaps(data[s:e]),
+                    labels=labels[s:e, 0],
                     meta={"run": run, "part": str(part)},
+                    tasks={name: labels[s:e, k] for k, name in enumerate(_TASK_COLS, start=1)},
+                    t=t[s:e] / 1000.0,
                 )
-
-
-@register
-class Opportunity(_OpportunityBuilder):
-    """OPPORTUNITY with the modes-of-locomotion track (stand, walk, sit, lie)."""
-
-    info = INFO
-    label_col = _LOCOMOTION_COL
-
-
-@register
-class OpportunityGestures(_OpportunityBuilder):
-    """OPPORTUNITY with the 17 mid-level gestures track."""
-
-    info = INFO_GESTURES
-    label_col = _GESTURE_COL

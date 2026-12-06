@@ -1,19 +1,50 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
+from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 import har_datasets as hd
-from har_datasets.features import SparseCodingFeatures
+from har_datasets.evaluation import fold_features
 from har_datasets.features.compute import compute_features
 from har_datasets.flows import Flow, Window
 
 
+class _Projection(TransformerMixin, BaseEstimator):
+    """A learned extractor that is quick to fit: per-channel energy, then a projection fitted to the windows.
+
+    It records how many windows it was fitted on, so tests can see what reached ``fit``.
+    """
+
+    def __init__(self, n_components=12, fs=None):
+        self.n_components = n_components
+        self.fs = fs
+
+    def _energy(self, X):
+        X = np.asarray(X, dtype=np.float64)
+        return np.hstack([X.mean(2), X.std(2)])
+
+    def fit(self, X, y=None):
+        E = self._energy(X)
+        self.mean_ = E.mean(0)
+        self.components_ = np.random.default_rng(len(X)).normal(size=(E.shape[1], self.n_components))
+        self.n_fitted_ = len(X)
+        return self
+
+    def transform(self, X):
+        return (self._energy(X) - self.mean_) @ self.components_
+
+    def get_feature_names_out(self, input_features=None):
+        return np.array([f"p{k}" for k in range(self.n_components)])
+
+
 def _extractor(fs):
-    return SparseCodingFeatures(n_atoms=6, patch=0.2, stride=0.1, fs=fs, max_patches=500, max_iter=2)
+    return _Projection(fs=fs)
 
 
 def _model():
@@ -21,6 +52,7 @@ def _model():
 
 
 def test_fitted_per_fold_on_training_subjects_only(windows):
+    """Fold k's extractor sees fold k's training windows only."""
     folds = hd.Folds.make(windows, "kfold-2")
     sc = hd.fit_features(windows, _extractor(windows.fs), folds)
     assert set(sc.extractors) == {0, 1}
@@ -78,3 +110,71 @@ def test_one_extractor_per_scale(dataset):
     assert hd.fit_evaluate(w, _model(), features=sc).report.across_folds["accuracy"].mean > 0.5
     with pytest.raises(KeyError):
         hd.fit_features(w, {"9s": _extractor(w.fs)}, "kfold-2")
+
+
+def test_unlabelled_windows_are_left_out(dataset):
+    w = dataset.window(2.0, 1.0, keep_unlabelled=True)
+    labelled = w.labelled()
+    sc = hd.fit_features(w, _extractor(w.fs), "kfold-2")
+    assert sc.matrix(0, w).shape == (len(labelled), 12)
+    for fold, train in enumerate(sc.folds.splits(labelled)):
+        assert sc.extractor(fold).n_fitted_ == len(train[0])
+    assert hd.fit_evaluate(w, _model(), features=sc).report.pooled.overall.n_samples == len(labelled)
+
+
+def test_fold_matrices_are_float32_and_not_kept(windows):
+    """A matrix per fold would hold folds times the data: each is computed when asked, in float32."""
+    sc = hd.fit_features(windows, _extractor(windows.fs), "kfold-2")
+    calls = []
+    extractor = sc.extractor(0)
+    original = extractor.transform
+    extractor.transform = lambda X: (calls.append(len(X)), original(X))[1]
+    first, second = sc.matrix(0, windows), sc.matrix(0, windows)
+    assert first.dtype == second.dtype == np.float32 and calls == [len(windows)] * 2
+    np.testing.assert_array_equal(first, second)
+    assert not any(isinstance(v, dict) and v for k, v in vars(sc).items() if "memo" in k)
+    np.testing.assert_allclose(first, original(windows.X).astype(np.float32))
+
+
+def test_fold_input_computes_the_matrix_where_it_is_sent(windows):
+    import pickle
+
+    F, names = compute_features(windows, "statistical")
+    sc = hd.fit_features(windows, _extractor(windows.fs), "kfold-2").with_columns(F, names)
+    item = sc.fold_input(1, windows)
+    assert item.extractor is sc.extractor(1) and item.X is windows.X and item.extra.dtype == np.float32
+    np.testing.assert_array_equal(pickle.loads(pickle.dumps(item)).matrix(), sc.matrix(1, windows))
+
+
+def _renamed(windows, dataset, subjects):
+    return replace(windows, dataset=dataset, subjects=np.asarray(subjects))
+
+
+@pytest.mark.parametrize(("target", "pooled"), [("recorded", "relabelled"), ("relabelled", "recorded")])
+def test_pretraining_leaves_out_test_subjects_under_every_name(windows, target, pooled, monkeypatch):
+    """The same recordings under another dataset's name (flows.SAME_RECORDINGS) are left out too."""
+    from har_datasets.flows import pool
+
+    monkeypatch.setitem(pool.SAME_RECORDINGS, "relabelled", "recorded")  # no built-in dataset re-labels another
+    w = _renamed(windows, target, windows.subjects)
+    names = np.array([f"{pooled}:{s}" for s in windows.subjects])
+    names[windows.subjects == "3"] = "other:3"  # another dataset's subject "3": not the same person
+    pretrain = _renamed(windows, "pool", names)
+    with pytest.warns(UserWarning, match=r"test subject\(s\) \['3'\]"):  # "other:3" is not this subject 3
+        sc = hd.fit_features(w, _extractor(w.fs), "kfold-2", pretrain=pretrain)
+    for fold, test in enumerate(sc.folds.test):
+        excluded = {f"{pooled}:{s}" for s in test}
+        assert not excluded & set(sc.train_subjects[fold])
+        expected = int((~np.isin(names, sorted(excluded))).sum())
+        assert sc.extractor(fold).n_fitted_ == expected
+
+
+def test_pretraining_warns_when_a_test_subject_has_no_windows_there(windows):
+    names = np.array([f"synthetic:{s}" for s in windows.subjects])
+    names[windows.subjects == "0"] = "renamed:0"  # subject 0 under a name nothing matches
+    pretrain = _renamed(windows, "pool", names)
+    with pytest.warns(UserWarning, match=r"no pretraining windows belong to test subject\(s\) \['0'\]"):
+        hd.fit_features(windows, _extractor(windows.fs), "loso", pretrain=pretrain)
+    unrelated = _renamed(windows, "pool", np.array([f"other:{s}" for s in windows.subjects]))
+    rows = fold_features._pretrain_rows(windows, unrelated, np.flatnonzero(windows.subjects == "0"), 0)
+    assert len(rows) == len(windows)  # nothing of this dataset in the pool: nothing to leave out, no warning

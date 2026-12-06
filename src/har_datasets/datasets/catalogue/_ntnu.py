@@ -14,11 +14,11 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.signal import butter, sosfiltfilt
 
 from har_datasets.core.info import imu
 from har_datasets.core.vocabulary import GRAVITY
 from har_datasets.datasets.base import RawSession
+from har_datasets.datasets.catalogue._signal import nearest, resample
 
 FS = 50.0
 #: timestamp gaps longer than this (seconds) start a new session; shorter ones are interpolated
@@ -60,7 +60,8 @@ SESSION_NOTE = (
 
 def read_csv(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return (time in seconds from the first sample, acceleration in m/s^2, integer labels)."""
-    df = pd.read_csv(path, usecols=["timestamp", *COLUMNS, "label"], engine="c")
+    df = pd.read_csv(path, usecols=["timestamp", *COLUMNS, "label"], engine="pyarrow")
+    # pyarrow usually parses the timestamps itself; to_datetime parses them if it left them as text
     ns = pd.to_datetime(df["timestamp"], format="ISO8601").to_numpy("datetime64[ns]").astype(np.int64)
     t = (ns - ns[0]) / 1e9
     data = df[list(COLUMNS)].to_numpy(np.float64) * GRAVITY
@@ -74,16 +75,8 @@ def read_csv(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 def _uniform(t: np.ndarray, x: np.ndarray, y: np.ndarray, fs: float) -> tuple[np.ndarray, np.ndarray]:
     """Resample one gap-free segment onto a uniform grid at ``fs`` (anti-aliasing when downsampling)."""
     native = 1.0 / float(np.median(np.diff(t)))
-    if native > 1.5 * fs and len(t) > 30:
-        sos = butter(4, 0.4 * fs, fs=native, output="sos")
-        x = sosfiltfilt(sos, x, axis=0)
     grid = t[0] + np.arange(int(np.floor((t[-1] - t[0]) * fs + 1e-6)) + 1) / fs
-    out = np.empty((len(grid), x.shape[1]))
-    for c in range(x.shape[1]):
-        out[:, c] = np.interp(grid, t, x[:, c])
-    i = np.clip(np.searchsorted(t, grid), 1, len(t) - 1)
-    i -= (grid - t[i - 1]) < (t[i] - grid)
-    return out, y[i]
+    return resample(t, x, grid, fs, native), y[nearest(t, grid, ties="right")]
 
 
 def sessions(path: Path, subject: str, fs: float = FS) -> Iterator[RawSession]:

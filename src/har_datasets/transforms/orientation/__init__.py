@@ -22,12 +22,15 @@ devices into a reference frame: the frame most of the target's own groups share,
 compares moments that turn with the device (the direction of gravity, the covariances of the accelerometer and
 gyroscope and their cross-covariance) over the 24 rotations that map axes onto axes (multiples of 90 degrees),
 then refines the best few over every rotation. The result is an :class:`Alignment`: rotations as data, applied
-with :meth:`Alignment.apply` to a dataset or to windows.
+with :meth:`Alignment.apply` to a dataset or to windows. Labels are read only on the reference (training) side: the
+target's rotations come from all its samples.
 """
 
+from har_datasets.core.channels import VECTOR_AXES
 from har_datasets.transforms.orientation.alignment import (
     Alignment,
     Samples,
+    SessionLayout,
     Signature,
     align,
     distance,
@@ -37,7 +40,6 @@ from har_datasets.transforms.orientation.alignment import (
 from har_datasets.transforms.orientation.invariant import add_tilt, vertical_horizontal
 from har_datasets.transforms.orientation.rotation import (
     FRAME_MODALITIES,
-    VECTOR_AXES,
     By,
     Rotations,
     as_rotation,
@@ -56,6 +58,7 @@ __all__ = [
     "By",
     "Rotations",
     "Samples",
+    "SessionLayout",
     "Signature",
     "add_tilt",
     "align",

@@ -19,11 +19,13 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.signal import butter, sosfiltfilt
+import pyarrow as pa
+import pyarrow.csv as pa_csv
 
 from har_datasets.core.config import raw_dir as _raw_dir
 from har_datasets.core.info import DatasetInfo, RemoteFile, imu
 from har_datasets.datasets.base import DatasetBuilder, RawSession
+from har_datasets.datasets.catalogue._signal import grid_valid_runs, interp_columns, intersect_runs, lowpass, nearest
 from har_datasets.datasets.registry import register
 from har_datasets.logging import logger
 
@@ -84,13 +86,14 @@ _COMMON_NOTES = (
     "recording; Gear creation clocks advance only while the watch is streaming). Arrival_Time (ms, a shared "
     "wall clock) is the clock the ground truth is aligned to (label boundaries coincide across devices in "
     "Arrival_Time only), but it is batched (up to ~85% duplicate values on the watches). So each sample's "
-    "time is its Creation_Time plus a smooth estimate of the arrival latency (rolling minimum of "
-    "Arrival_Time - Creation_Time over 2 s, then a 2 s rolling mean), computed separately within pieces "
-    "free of gaps > 1 s in either clock or jumps > 1 s in their offset. Samples that would go back in time "
-    "are dropped, as are duplicate timestamps. "
-    "Resampling: accelerometer and gyroscope are linearly interpolated onto a common 200 Hz grid where both "
-    "have data, low-pass filtered (4th-order zero-phase Butterworth, 20 Hz) and decimated to 50 Hz. Grid "
-    "points inside a gap > 1 s in either stream split the session; pieces shorter than 3 s are dropped. "
+    "time is its Creation_Time plus a smooth estimate of the arrival latency (a forward-looking rolling minimum "
+    f"of Arrival_Time - Creation_Time over {_STALL_WINDOW:g} s, then a {_SMOOTH_WINDOW:g} s rolling mean), computed "
+    f"separately within pieces free of gaps > {_MAX_GAP:g} s in either clock or jumps > {_MAX_GAP:g} s in their "
+    "offset. Samples that would go back in time are dropped, as are duplicate timestamps. "
+    "Resampling: accelerometer and gyroscope are linearly interpolated onto a common "
+    f"{_OVERSAMPLE:g} Hz grid where both have data, low-pass filtered (4th-order zero-phase Butterworth, "
+    f"{_CUTOFF:g} Hz) and decimated to {FS:g} Hz. Grid points inside a gap > {_MAX_GAP:g} s in either stream "
+    f"split the session; pieces shorter than {_MIN_LEN:g} s are dropped. "
     "Labels come from the accelerometer row nearest to each output sample. "
     "'null' (between and around activities) is unlabelled. No official train/test split (the paper uses "
     "leave-one-user-out and leave-one-model-out). Session meta: 'device' (e.g. 'nexus4_1'), 'model', 'kind' "
@@ -164,6 +167,20 @@ WATCH_INFO = DatasetInfo(
 )
 
 
+_CATEGORY = pa.dictionary(pa.int32(), pa.string())
+#: the columns read from the sensor CSVs, with their types
+_COLUMN_TYPES = {
+    "Arrival_Time": pa.int64(),
+    "Creation_Time": pa.int64(),
+    "x": pa.float32(),
+    "y": pa.float32(),
+    "z": pa.float32(),
+    "User": _CATEGORY,
+    "Device": _CATEGORY,
+    "gt": _CATEGORY,
+}
+
+
 @dataclass
 class _Stream:
     """One user x device x sensor stream, sorted by sample order."""
@@ -206,22 +223,16 @@ def _timeline(ct_ns: np.ndarray, at_ms: np.ndarray) -> np.ndarray:
 def _read(path: Path, devices: frozenset[str]) -> dict[tuple[str, str], _Stream]:
     """Read one sensor CSV into per (user, device) streams for the given device models."""
     logger.info("hhar: reading {}", path.name)
-    df = pd.read_csv(
-        path,
-        usecols=["Arrival_Time", "Creation_Time", "x", "y", "z", "User", "Device", "gt"],
-        dtype={
-            "Arrival_Time": "int64",
-            "Creation_Time": "int64",
-            "x": "float32",
-            "y": "float32",
-            "z": "float32",
-            "User": "category",
-            "Device": "category",
-            "gt": "category",
-        },
-        keep_default_na=False,  # the label 'null' must not become NaN
-        engine="c",
+    # pyarrow directly: the strings come out as categories without pandas converting them (3x faster)
+    options = pa_csv.ConvertOptions(
+        include_columns=list(_COLUMN_TYPES),
+        column_types=_COLUMN_TYPES,
+        strings_can_be_null=False,  # the label 'null' must not become missing
+        null_values=[],
     )
+    df = pa_csv.read_csv(path, convert_options=options).to_pandas()
+    # the label of every category code (code -1, a missing label, would read "nan" as str() makes it)
+    names = np.array([*map(str, df["gt"].cat.categories), "nan"], dtype=object)
     out: dict[tuple[str, str], _Stream] = {}
     for (user, device), grp in df.groupby(["User", "Device"], observed=True, sort=True):
         if _model(str(device)) not in devices or len(grp) < 2:
@@ -233,17 +244,21 @@ def _read(path: Path, devices: frozenset[str]) -> dict[tuple[str, str], _Stream]
         out[(str(user), str(device))] = _Stream(
             t=t[keep],
             xyz=g[["x", "y", "z"]].to_numpy(np.float64)[keep],
-            gt=g["gt"].astype(str).to_numpy()[keep],
+            gt=names[g["gt"].cat.codes.to_numpy()[keep]],
         )
     del df
     return out
 
 
-def _valid(t: np.ndarray, grid: np.ndarray) -> np.ndarray:
-    """Grid points inside t's range and not inside a gap longer than _MAX_GAP."""
-    idx = np.clip(np.searchsorted(t, grid), 1, len(t) - 1)
-    valid: np.ndarray = (grid >= t[0]) & (grid <= t[-1]) & (t[idx] - t[idx - 1] <= _MAX_GAP)
-    return valid
+def _interp(grid: np.ndarray, s: _Stream) -> np.ndarray:
+    """The stream ``s`` linearly interpolated at the times ``grid`` (increasing), from the samples around them only.
+
+    np.interp copies the whole stream on every call, so slicing it to the samples that bracket ``grid`` first saves
+    most of the time and gives the same values.
+    """
+    lo = max(int(np.searchsorted(s.t, grid[0], side="right")) - 1, 0)
+    hi = min(int(np.searchsorted(s.t, grid[-1], side="left")) + 1, len(s.t))
+    return interp_columns(grid, s.t[lo:hi], s.xyz[lo:hi])
 
 
 def _sessions(subject: str, device: str, acc: _Stream, gyro: _Stream) -> Iterator[RawSession]:
@@ -252,30 +267,23 @@ def _sessions(subject: str, device: str, acc: _Stream, gyro: _Stream) -> Iterato
     stop = min(acc.t[-1], gyro.t[-1])
     if stop - start < _MIN_LEN:
         return
-    # grid on absolute multiples of 1/_OVERSAMPLE so decimation keeps a fixed phase
+    # grid k / _OVERSAMPLE for k0 <= k <= k1, on absolute multiples so decimation keeps a fixed phase; it is not built
+    # whole, since a few stray samples can stretch it over a day and a half (user a, nexus4_1)
     k0 = int(np.ceil(start * FS)) * _DECIMATE
     k1 = int(np.floor(stop * _OVERSAMPLE))
-    grid = np.arange(k0, k1 + 1) / _OVERSAMPLE
-    ok = _valid(acc.t, grid) & _valid(gyro.t, grid)
-    edges = np.flatnonzero(np.diff(np.concatenate(([0], ok.astype(np.int8), [0]))))
-    sos = butter(4, _CUTOFF, fs=_OVERSAMPLE, output="sos")
+    ok = intersect_runs(*(grid_valid_runs(s.t, k0, k1, _OVERSAMPLE, _MAX_GAP) for s in (acc, gyro)))
     model = _model(device)
     name, kind = _MODELS[model]
     part = 0
-    for lo, b in zip(edges[::2], edges[1::2], strict=True):
-        a = lo + (-lo) % _DECIMATE  # start on a 50 Hz grid point
+    for lo, b in zip(*ok, strict=True):
+        a = int(lo) + (-int(lo)) % _DECIMATE  # start on a 50 Hz grid point
         if (b - a) / _OVERSAMPLE < _MIN_LEN:
             continue
-        g = grid[a:b]
-        hi = np.column_stack(
-            [np.interp(g, s.t, s.xyz[:, j]) for s in (acc, gyro) for j in range(3)],
-        )
-        data = sosfiltfilt(sos, hi, axis=0)[::_DECIMATE]
+        g = np.arange(k0 + a, k0 + int(b)) / _OVERSAMPLE
+        hi = np.column_stack([_interp(g, acc), _interp(g, gyro)])
+        data = lowpass(hi, _CUTOFF, _OVERSAMPLE)[::_DECIMATE]
         g50 = g[::_DECIMATE]
-        # label of the nearest accelerometer sample
-        idx = np.clip(np.searchsorted(acc.t, g50), 1, len(acc.t) - 1)
-        nearer_left = (g50 - acc.t[idx - 1]) <= (acc.t[idx] - g50)
-        labels = acc.gt[np.where(nearer_left, idx - 1, idx)]
+        labels = acc.gt[nearest(acc.t, g50)]  # label of the nearest accelerometer sample
         yield RawSession(
             subject=subject,
             data=data,

@@ -202,6 +202,7 @@ class HangTimeHAR(DatasetBuilder):
                 f,
                 usecols=["timestamp", *_ACC_COLS, "coarse", "basketball", "locomotion"],
                 dtype=dict.fromkeys(_ACC_COLS, np.float64),
+                engine="pyarrow",
             )
             t = pd.to_datetime(df["timestamp"]).to_numpy().astype("datetime64[ns]").astype(np.int64) / 1e9
             acc = df[_ACC_COLS].to_numpy(np.float64) * GRAVITY

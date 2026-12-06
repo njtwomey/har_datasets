@@ -3,7 +3,7 @@
 Structure (all pydantic, so it round-trips through JSON)::
 
     EvaluationReport
-    ├── classes, strategy, schema_version
+    ├── classes, all_classes, strategy, schema_version
     ├── provenance: Provenance         dataset, windows (fingerprint and recipe), features, model, versions, time
     ├── folds: [FoldReport]            one per outer fold
     │   ├── fold, train_subjects, test_subjects, n_train, n_test, timings
@@ -24,23 +24,65 @@ Structure (all pydantic, so it round-trips through JSON)::
     └── segments: SegmentMetrics       the predictions over time: segments, edit score, segmental F1, switches
                                        per minute, Ward et al.'s event errors (see :mod:`.timeline`)
 
-Conventions: macro and weighted averages are over the classes present in the true labels (a test subject who
-never performed an activity does not count as a zero). Undefined values (e.g. recall of an absent class, AUROC
-with a single class) are ``None``, never NaN. Reports of schema version 1 (no provenance, no segments) still load.
+Conventions (schema version 3): macro and weighted averages of precision, recall, F1 and Jaccard follow
+scikit-learn: they are over the classes in the true *or* predicted labels, and a class that is never predicted (or
+never true) counts with 0 where its value is undefined. Classes in neither (a test subject who never performed an
+activity, and was never predicted to) do not count. Balanced accuracy, G-mean, AUROC and average precision are over
+the classes present in the true labels, as in scikit-learn. Undefined values (e.g. recall of an absent class, AUROC
+with a single class) are ``None``, never NaN.
+
+Older reports still load (:meth:`EvaluationReport.load`): their ``schema_version`` says which conventions their
+numbers follow. Before version 3, macro and weighted averages were over the classes present in the true labels
+only; version 1 has no provenance and no segment metrics. Reports written by a newer version of the library are
+refused with a clear message rather than misread.
 """
 
 from __future__ import annotations
 
-import re
+import json
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
-from pydantic import BaseModel, ConfigDict, JsonValue
+from pydantic import BaseModel, ConfigDict, JsonValue, model_validator
 
-SCHEMA_VERSION = 2
-#: a JSON array with no nested arrays / objects (JSON strings cannot contain raw newlines, so this is safe)
-_FLAT_ARRAY = re.compile(r"\[[^\[\]{}]*\]")
+SCHEMA_VERSION = 3
+
+
+def compact_json(model: BaseModel, indent: int = 2) -> str:
+    """``model`` as indented JSON, with every innermost array (one holding no arrays or objects) on a single line.
+
+    Contingency-table rows and label lists then read as rows. The values are exactly those of
+    ``model.model_dump_json()`` (non-finite floats are null), so the text loads back to an equal model.
+
+    Example:
+        >>> class Table(BaseModel):
+        ...     rows: list[list[int]]
+        >>> print(compact_json(Table(rows=[[1, 2], [3, 4]])))
+        {
+          "rows": [
+            [1, 2],
+            [3, 4]
+          ]
+        }
+    """
+    return _dump(json.loads(model.model_dump_json()), indent, 0)
+
+
+def _dump(value: JsonValue, indent: int, level: int) -> str:
+    pad, inner = " " * (indent * level), " " * (indent * (level + 1))
+    if isinstance(value, dict):
+        if not value:
+            return "{}"
+        items = [f"{inner}{json.dumps(k, ensure_ascii=False)}: {_dump(v, indent, level + 1)}" for k, v in value.items()]
+        return "{\n" + ",\n".join(items) + "\n" + pad + "}"
+    if isinstance(value, list):
+        if all(not isinstance(v, dict | list) for v in value):
+            return "[" + ", ".join(json.dumps(v, ensure_ascii=False) for v in value) + "]"
+        return "[\n" + ",\n".join(inner + _dump(v, indent, level + 1) for v in value) + "\n" + pad + "]"
+    return json.dumps(value, ensure_ascii=False)
 
 
 class _Model(BaseModel):
@@ -241,7 +283,10 @@ class Report(_Model):
 
 
 class Stats(_Model):
-    """Distribution of a metric over folds (None-valued folds excluded; ``n`` counts the rest)."""
+    """Distribution of a metric over folds (None-valued folds excluded; ``n`` counts the rest).
+
+    ``std`` is the sample standard deviation, None for a single fold (holdout, predefined and transfer runs).
+    """
 
     mean: float | None
     std: float | None
@@ -252,11 +297,11 @@ class Stats(_Model):
 
     @classmethod
     def of(cls, values: list[float | None]) -> Stats:
-        """Summarise values, ignoring None."""
+        """Summarise values, ignoring None. The spread of fewer than two values (``std``) is None, not 0."""
         v = np.array([x for x in values if x is not None], dtype=float)
         if len(v) == 0:
             return cls(mean=None, std=None, min=None, max=None, median=None, n=0)
-        std = float(v.std(ddof=1)) if len(v) > 1 else 0.0
+        std = float(v.std(ddof=1)) if len(v) > 1 else None
         return cls(
             mean=float(v.mean()), std=std, min=float(v.min()), max=float(v.max()), median=float(np.median(v)), n=len(v)
         )
@@ -300,17 +345,61 @@ class Provenance(_Model):
     created: str | None = None
 
 
+def _v1_to_v2(data: dict[str, Any]) -> dict[str, Any]:
+    """Version 2 added provenance and segment metrics: version 1 reports have neither (both default to None)."""
+    return data
+
+
+def _v2_to_v3(data: dict[str, Any]) -> dict[str, Any]:
+    """Version 3 changed the macro / weighted convention (numbers are kept as written) and added ``all_classes``."""
+    return {**data, "all_classes": data.get("all_classes")}
+
+
+#: version -> the migration from it to the next version (structure only: numbers keep the conventions they had)
+_MIGRATIONS: dict[int, Callable[[dict[str, Any]], dict[str, Any]]] = {1: _v1_to_v2, 2: _v2_to_v3}
+
+
 class EvaluationReport(_Model):
-    """The complete record of an evaluation."""
+    """The complete record of an evaluation.
+
+    Attributes:
+        schema_version: The schema the report was written with; it says which conventions its numbers follow (see
+            the module docstring). Older reports are migrated on loading, newer ones refused.
+        strategy: The evaluation strategy (``"loso"``, ``"kfold-5"``, ``"transfer"``, ...).
+        classes: The classes in the evaluated windows, sorted: the order of confusion matrices and probabilities.
+        all_classes: The windows' full class list in its own order (that of the dataset or task), including classes
+            these windows lack: plots use it so a class keeps its colour across plots. None in reports before
+            version 3.
+    """
 
     schema_version: int = SCHEMA_VERSION
     strategy: str
     classes: list[str]
+    all_classes: list[str] | None = None
     provenance: Provenance | None = None
     folds: list[FoldReport]
     pooled: Report
     across_folds: dict[str, Stats]
     per_class_across_folds: dict[str, dict[str, Stats]]
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate(cls, data: object) -> object:
+        """Bring the stored structure of an older report up to date; refuse a report from a newer version."""
+        if not isinstance(data, dict):
+            return data
+        version = data.get("schema_version", SCHEMA_VERSION)
+        if not isinstance(version, int) or version < 1:
+            raise ValueError(f"Invalid schema_version {version!r}")
+        if version > SCHEMA_VERSION:
+            raise ValueError(
+                f"This report has schema version {version}, written by a newer har-datasets; this version reads "
+                f"schema versions up to {SCHEMA_VERSION}. Upgrade har-datasets to load it."
+            )
+        out = dict(data)
+        for v in range(version, SCHEMA_VERSION):
+            out = _MIGRATIONS[v](out)
+        return out
 
     @classmethod
     def from_folds(
@@ -320,6 +409,7 @@ class EvaluationReport(_Model):
         folds: list[FoldReport],
         pooled: Report,
         provenance: Provenance | None = None,
+        all_classes: list[str] | None = None,
     ) -> EvaluationReport:
         """Assemble a report, computing the across-fold statistics."""
         flats = [f.report.flat() for f in folds]
@@ -334,14 +424,13 @@ class EvaluationReport(_Model):
             for c in classes
         }
         return cls(
-            strategy=strategy, classes=classes, provenance=provenance, folds=folds, pooled=pooled,
-            across_folds=across, per_class_across_folds=per_class,
+            strategy=strategy, classes=classes, all_classes=all_classes, provenance=provenance, folds=folds,
+            pooled=pooled, across_folds=across, per_class_across_folds=per_class,
         )  # fmt: skip
 
     def to_json(self) -> str:
         """Indented JSON with every innermost array (contingency-table rows, label lists) on a single line."""
-        return _FLAT_ARRAY.sub(lambda m: re.sub(r"\s*\n\s*", " ", m.group(0)).replace("[ ", "[").replace(" ]", "]"),
-                               self.model_dump_json(indent=2))  # fmt: skip
+        return compact_json(self)
 
     def save(self, path: str | Path) -> Path:
         """Write :meth:`to_json` to ``path``."""
@@ -352,5 +441,10 @@ class EvaluationReport(_Model):
 
     @classmethod
     def load(cls, path: str | Path) -> EvaluationReport:
-        """Read a report written by :meth:`save`."""
+        """Read a report written by :meth:`save` (by this or an older version of the library).
+
+        Raises:
+            pydantic.ValidationError: If the file is not a report, or was written by a newer version (a
+                ``ValueError`` whose message says so).
+        """
         return cls.model_validate_json(Path(path).read_text())

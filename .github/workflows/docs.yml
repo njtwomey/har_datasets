@@ -1,0 +1,55 @@
+name: Docs
+
+# Builds the documentation site and publishes it to GitHub Pages. Nothing runs until the repository variable
+# PUBLISH_DOCS is "true" (Settings > Secrets and variables > Actions > Variables), with GitHub Pages set to
+# deploy from GitHub Actions (Settings > Pages > Source).
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  NO_MKDOCS_2_WARNING: "1"
+  DISABLE_MKDOCS_2_WARNING: "true"
+
+jobs:
+  build:
+    name: Build the site
+    if: vars.PUBLISH_DOCS == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked --group docs
+      - run: make site
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: build/site
+
+  deploy:
+    name: Publish to GitHub Pages
+    needs: build
+    if: vars.PUBLISH_DOCS == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

@@ -31,6 +31,7 @@ import pandas as pd
 from har_datasets.core.info import ChannelSpec, DatasetInfo, RemoteFile, imu
 from har_datasets.core.vocabulary import GRAVITY, register_modality, register_site
 from har_datasets.datasets.base import DatasetBuilder, RawSession
+from har_datasets.datasets.catalogue._signal import grid_valid, interp_columns, runs
 from har_datasets.datasets.registry import register
 
 FS = 20.0
@@ -201,8 +202,8 @@ INFO = DatasetInfo(
         "(tl) and bottom-right (br) corners of the 2D box; centre_x/y/z and the front-left-top (flt) and "
         "bottom-right-back (brb) corners of the 3D box. The paper describes 640 x 480 images, but the published 2D "
         "coordinates stay within 4-309 px horizontally and 4-235 px vertically, as for a 320 x 240 image. "
-        "PIR ('pir' at each of the nine rooms): 1 inside an activation interval of that room's sensor, else 0 "
-        "(the paper warns the PIR sensors are noisy). "
+        "PIR ('pir' at each of the nine rooms): 1 inside a [start, end) activation interval of that room's sensor, "
+        "else 0 (the paper warns the PIR sensors are noisy). "
         "Labels: annotations_<k>.csv holds annotator k's labels as [start, end) intervals (one or two annotators "
         "per sequence, listed in meta.json; meta 'annotators'). A grid point takes the label that more than half "
         "of the sequence's annotators gave it: with one annotator their label, with two only labels they agree "
@@ -233,6 +234,10 @@ def _intervals(path: Path) -> pd.DataFrame:
 def majority(annotations: Sequence[pd.DataFrame], t: np.ndarray, names: Sequence[str]) -> np.ndarray:
     """The name more than half of the annotators gave each time in ``t`` (:data:`NO_LABEL` where none did).
 
+    Every interval counts: where one annotator's intervals overlap, the interval that starts later gives the name
+    for the time they share, and an enclosing interval's name holds again once a nested one ends. (The published
+    files have no overlapping intervals.)
+
     Args:
         annotations: One table of [start, end) intervals (columns ``start``, ``end``, ``name``) per annotator.
         t: Times, in seconds.
@@ -245,16 +250,19 @@ def majority(annotations: Sequence[pd.DataFrame], t: np.ndarray, names: Sequence
         KeyError: If an interval carries a name not in ``names``.
     """
     index = {n: i for i, n in enumerate(names)}
+    t = np.asarray(t, dtype=float)
+    order = np.argsort(t, kind="stable")
+    ts = t[order]
     codes = np.full((len(annotations), len(t)), -1, dtype=np.int64)
     for k, ann in enumerate(annotations):
         unknown = sorted(set(ann["name"]) - set(index))
         if unknown:
             raise KeyError(f"sphere_challenge: unknown annotation names {unknown}")
-        starts, ends = ann["start"].to_numpy(float), ann["end"].to_numpy(float)
-        code = np.array([index[n] for n in ann["name"]], dtype=np.int64)
-        i = np.searchsorted(starts, t, side="right") - 1
-        inside = (i >= 0) & (t < ends[np.maximum(i, 0)])
-        codes[k] = np.where(inside, code[np.maximum(i, 0)], -1)
+        painted = np.full(len(t), -1, dtype=np.int64)
+        intervals = ann[["start", "end", "name"]].sort_values("start", kind="stable")
+        for start, end, name in intervals.itertuples(index=False):
+            painted[np.searchsorted(ts, start, side="left") : np.searchsorted(ts, end, side="left")] = index[name]
+        codes[k, order] = painted
     out = np.full(len(t), len(names), dtype=np.int64)  # len(names): no majority
     for c in range(len(names)):
         out[2 * (codes == c).sum(axis=0) > len(annotations)] = c
@@ -275,10 +283,7 @@ def interpolate(t: np.ndarray, values: np.ndarray, grid: np.ndarray, max_gap: fl
     """
     if len(t) < 2:
         return np.zeros((len(grid), values.shape[1])), np.zeros(len(grid), dtype=bool)
-    i = np.clip(np.searchsorted(t, grid), 1, len(t) - 1)
-    valid: np.ndarray = (grid >= t[0]) & (grid <= t[-1]) & (t[i] - t[i - 1] <= max_gap)
-    out = np.column_stack([np.interp(grid, t, values[:, j]) for j in range(values.shape[1])])
-    return out, valid
+    return interp_columns(grid, t, values), grid_valid(t, grid, max_gap)
 
 
 def _observations(df: pd.DataFrame, columns: Sequence[str]) -> tuple[np.ndarray, np.ndarray]:
@@ -295,8 +300,8 @@ def _pir(path: Path, grid: np.ndarray) -> np.ndarray:
         raise KeyError(f"sphere_challenge: PIR sensors in unknown rooms {unknown}")
     out = np.zeros((len(grid), len(ROOMS)))
     rooms = list(ROOMS)
-    for start, end, name in df.itertuples(index=False):
-        a, b = np.searchsorted(grid, start, side="left"), np.searchsorted(grid, end, side="right")
+    for start, end, name in df[["start", "end", "name"]].itertuples(index=False):  # by name: usecols keeps file order
+        a, b = np.searchsorted(grid, start, side="left"), np.searchsorted(grid, end, side="left")
         out[a:b, rooms.index(name)] = 1.0
     return out
 
@@ -335,12 +340,6 @@ def grid_sequence(seq: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return grid, np.column_stack(columns), acc_valid
 
 
-def _runs(mask: np.ndarray) -> list[tuple[int, int]]:
-    """``[start, end)`` of the runs of True."""
-    edges = np.flatnonzero(np.diff(np.r_[0, mask.astype(np.int8), 0]))
-    return list(zip(edges[::2].tolist(), edges[1::2].tolist(), strict=True))
-
-
 def sequence_labels(seq: Path, grid: np.ndarray, kind: str = "annotations") -> np.ndarray:
     """Per grid point, the majority activity (``kind="annotations"``) or room (``kind="location"``) of a sequence."""
     files = sorted(seq.glob(f"{kind}_*.csv"))
@@ -353,6 +352,8 @@ class SphereChallenge(DatasetBuilder):
     """SPHERE challenge training set: wrist accelerometer, RSSI, video features and PIR on a 20 Hz grid."""
 
     info = INFO
+    #: 2: PIR activations as [start, end) intervals, like the annotations
+    version = "2"
 
     def generate_sessions(self, root: Path) -> Iterator[RawSession]:
         """Yield one session per piece of each sequence between accelerometer gaps longer than 1 s.
@@ -368,7 +369,7 @@ class SphereChallenge(DatasetBuilder):
             labels = sequence_labels(seq, grid)
             rooms = sequence_labels(seq, grid, "location")
             part = 0
-            for a, b in _runs(acc_valid):
+            for a, b in zip(*runs(acc_valid), strict=True):
                 if (b - a) / FS < MIN_LEN:
                     continue
                 meta = {

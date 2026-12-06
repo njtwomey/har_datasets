@@ -24,8 +24,21 @@ def _close():
 def test_dataset_plots(dataset):
     fig = viz.plot_session(dataset, 0, duration=60)
     assert len(fig.axes) == 4  # every channel: three sensors, then the activity timeline
+    s = dataset.sessions[0]
+    for ax, sensor in zip(fig.axes[:-1], ["wrist_right.acc", "wrist_right.gyro", "chest.acc"], strict=True):
+        for line, axis in zip(ax.lines, "xyz", strict=True):  # every sample of the first 60 s, in its unit
+            np.testing.assert_array_equal(
+                line.get_ydata(), s.data[:3000, dataset.channel_names.index(f"{sensor}.{axis}")]
+            )
+        np.testing.assert_allclose(ax.lines[0].get_xdata(), np.arange(3000) / dataset.fs)
+    assert fig.axes[0].get_ylabel() == dataset.channels[0].unit
     ax = viz.plot_class_durations(dataset)
     assert len(ax.patches) == len(dataset.classes) + 1  # + unlabelled
+    durations = dataset.class_durations() / 60
+    assert {t.get_text() for t in ax.get_yticklabels()} == {str(k) for k in durations.index}
+    widths = {t.get_text(): p.get_width() for t, p in zip(ax.get_yticklabels(), ax.patches, strict=True)}
+    assert widths == pytest.approx({str(k): v for k, v in durations.items()})
+    assert widths["<unlabelled>"] == min(widths.values())  # sorted: shortest (the 20 s of label 0) at the bottom
     with pytest.raises(KeyError):
         viz.plot_signals(dataset, channels=["nope"])
 
@@ -73,12 +86,29 @@ def test_result_plots(windows):
                         strategy="kfold-2")  # fmt: skip
     b = hd.fit_evaluate(windows, RandomForestClassifier(n_estimators=20, random_state=0), features="statistical",
                         strategy=a.fold_subjects)  # fmt: skip
-    viz.plot_confusion(a)
-    viz.plot_confusion(a.report.pooled, normalize=None)
-    viz.plot_reliability(a)
-    viz.plot_per_class(a)
-    viz.plot_per_class(a.report.pooled, "recall")
-    viz.plot_folds(a)
+    pooled = a.report.pooled
+    ax = viz.plot_confusion(a)
+    np.testing.assert_allclose(ax.images[0].get_array(), pooled.confusion.frame("true").to_numpy())
+    assert [t.get_text() for t in ax.get_xticklabels()] == pooled.confusion.labels
+    counts = viz.plot_confusion(pooled, normalize=None)
+    np.testing.assert_array_equal(counts.images[0].get_array(), np.array(pooled.confusion.counts))
+    fig = viz.plot_reliability(a)
+    bins = [b for b in pooled.calibration.bins if b.count >= 20 and b.accuracy is not None]
+    np.testing.assert_allclose(fig.axes[0].lines[1].get_ydata(), [b.accuracy for b in bins])
+    ax = viz.plot_per_class(a)
+    f1 = {c: s["f1"].mean for c, s in a.report.per_class_across_folds.items()}
+    bars = {t.get_text(): p.get_width() for t, p in zip(ax.get_yticklabels(), ax.patches, strict=True)}
+    assert bars == pytest.approx(f1)
+    assert list(bars) == sorted(f1, key=f1.get)  # best at the top
+    recall = viz.plot_per_class(pooled, "recall")
+    assert sorted(p.get_width() for p in recall.patches) == pytest.approx(
+        sorted(m.recall for m in pooled.per_class.values())
+    )
+    ax = viz.plot_folds(a)
+    np.testing.assert_allclose(
+        ax.collections[0].get_offsets()[:, 0], [f.report.flat()["f1_macro"] for f in a.report.folds]
+    )
+    assert ax.lines[0].get_xdata()[0] == pytest.approx(np.mean([f.report.flat()["f1_macro"] for f in a.report.folds]))
     ax = viz.plot_subjects(a)
     assert len(ax.get_xticklabels()) == len(set(windows.subjects.tolist()))
     viz.plot_subjects({"small": a, "large": b}, "log_loss")

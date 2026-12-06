@@ -35,9 +35,24 @@ def test_joblib_round_trip(tmp_path):
 
 
 def test_native_protocol(tmp_path, monkeypatch):
-    import sys
+    from har_datasets.core import persistence
 
-    monkeypatch.setattr(sys.modules[__name__], "Native", Native, raising=False)
     path = save_model(Native(7), tmp_path / "n")
-    assert read_manifest(path)["format"] == "native"
-    assert (path / "native.json").exists()
+    manifest = read_manifest(path)
+    assert manifest["format"] == "native" and (path / "native.json").exists()
+    # the class is imported back from its path in the manifest, so it must be importable there
+    monkeypatch.setattr(persistence, "import_target", lambda target: Native)
+    loaded = load_model(path)
+    assert isinstance(loaded, Native) and loaded.value == 7
+
+
+def test_loading_warns_about_other_library_versions(tmp_path):
+    import pytest
+
+    model = LogisticRegression().fit(np.eye(4), [0, 1, 0, 1])
+    path = save_model(model, tmp_path / "m")
+    manifest = read_manifest(path)
+    manifest["versions"] = {**manifest["versions"], "scikit-learn": "0.1", "har-datasets": "0.0.1"}
+    (path / "model.json").write_text(json.dumps(manifest))
+    with pytest.warns(UserWarning, match=r"har-datasets 0\.0\.1 \(now .*scikit-learn 0\.1"):
+        load_model(path)

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pytest
 
@@ -114,3 +116,35 @@ def test_correlation_matches_numpy(noise):
     iu = np.triu_indices(noise.shape[1], k=1)
     expected = np.stack([np.corrcoef(w)[iu] for w in noise])
     np.testing.assert_allclose(out, expected, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "extractor",
+    [
+        F.Flatten(),
+        F.StatisticalFeatures(),
+        F.SpectralFeatures(fs=FS),
+        F.WaveletFeatures(),
+        F.AutocorrelationFeatures(fs=FS, lags=(1.0, 2.0)),
+    ],
+    ids=lambda e: type(e).__name__,
+)
+def test_transform_refuses_windows_of_another_shape(extractor):
+    extractor.fit(np.zeros((2, 3, 128)))
+    with pytest.raises(ValueError, match="3 channels x 128 samples, got 3 x 64"):
+        extractor.transform(np.zeros((2, 3, 64)))
+    with pytest.raises(ValueError, match="got 4 x 128"):
+        extractor.transform(np.zeros((2, 4, 128)))
+
+
+def test_non_finite_features_are_counted_and_zeroed():
+    X = np.random.default_rng(0).standard_normal((4, 3, 64))
+    extractor = F.StatisticalFeatures(statistics=["mean", "std", "max"]).fit(X)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # finite windows: no warning
+        extractor.transform(X)
+    X[1, 0, 5] = np.nan
+    with pytest.warns(UserWarning, match="3 non-finite feature values in 1 of 4 windows, replaced by 0"):
+        out = extractor.transform(X)
+    np.testing.assert_array_equal(out[1, :3], 0.0)
+    assert np.isfinite(out).all()

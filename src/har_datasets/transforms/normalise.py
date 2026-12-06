@@ -14,7 +14,7 @@ from typing import Literal
 import numpy as np
 
 from har_datasets.core.dataset import HARDataset
-from har_datasets.transforms._select import channel_indices
+from har_datasets.transforms._select import channel_indices, require_finite
 
 type Method = Literal["zscore", "robust", "minmax"]
 type Scope = Literal["session", "subject"]
@@ -44,10 +44,15 @@ def normalise(
 
     Returns:
         The normalised dataset (units become dimensionless; channel units are left as metadata of origin).
+
+    Raises:
+        ValueError: If a normalised channel has non-finite values (one would turn the whole session or subject into
+            NaN): fill them first with :func:`~har_datasets.transforms.interpolate_missing`.
     """
     idx = channel_indices(ds, modalities)
     if not idx:
         return ds
+    require_finite(ds, idx, "normalise")
     groups: dict[str, list[int]] = {}
     for i, s in enumerate(ds.sessions):
         groups.setdefault(s.subject if scope == "subject" else str(i), []).append(i)

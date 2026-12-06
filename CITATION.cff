@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below. Please also cite each dataset you use (see docs/datasets.md)."
+type: software
+title: "har-datasets: standardised wearable human activity recognition datasets, preprocessing and benchmarks"
+authors:
+  - family-names: Twomey
+    given-names: Niall
+version: "0.2.0"
+license: MIT
+repository-code: "https://github.com/njtwomey/har_datasets"
+url: "https://github.com/njtwomey/har_datasets"
+keywords:
+  - human activity recognition
+  - wearable sensors
+  - accelerometer
+  - datasets
+  - benchmarking
+  - machine learning
