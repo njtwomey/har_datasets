@@ -122,4 +122,5 @@ addopts = "-ra --doctest-modules --import-mode=importlib"
 markers = [
     "network: downloads real datasets (run with make test-network)",
     "slow: deep-learning training tests (deselect with -m 'not slow')",
+    "notebooks: runs every tutorial notebook (run with make test-notebooks)",
 ]

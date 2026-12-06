@@ -23,15 +23,19 @@ from har_datasets import evaluation, features, flows, models, transforms
 from har_datasets.core import Cache, ChannelSpec, DatasetInfo, HARDataset, RemoteFile, Session, Windows, concat, imu
 from har_datasets.core.config import Settings, data_home, get_settings, results_dir
 from har_datasets.core.persistence import load_model, save_model
+from har_datasets.core.vocabulary import register_modality, register_site
 from har_datasets.datasets.base import DatasetBuilder, RawSession
 from har_datasets.datasets.registry import get_builder, get_info, list_datasets, load, register
 from har_datasets.evaluation import (
     Comparison,
     Evaluation,
+    Fitted,
     FoldFeatures,
     Folds,
     compare,
+    fit,
     fit_evaluate,
+    fit_evaluate_tasks,
     fit_evaluate_transfer,
     fit_features,
 )
@@ -63,6 +67,7 @@ __all__ = [
     "DatasetBuilder",
     "DatasetInfo",
     "Evaluation",
+    "Fitted",
     "Flow",
     "FoldFeatures",
     "Folds",
@@ -80,7 +85,9 @@ __all__ = [
     "enable_logging",
     "evaluation",
     "features",
+    "fit",
     "fit_evaluate",
+    "fit_evaluate_tasks",
     "fit_evaluate_transfer",
     "fit_features",
     "flows",
@@ -97,6 +104,8 @@ __all__ = [
     "make_windows",
     "models",
     "register",
+    "register_modality",
+    "register_site",
     "results_dir",
     "save_model",
     "transforms",

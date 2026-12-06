@@ -6,7 +6,7 @@ from collections.abc import Iterable
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from har_datasets.core.vocabulary import ACTIVITIES, MODALITIES, parse_placement
+from har_datasets.core.vocabulary import ACTIVITIES, ModalityKind, get_modality, parse_placement
 
 
 class RemoteFile(BaseModel):
@@ -20,7 +20,16 @@ class RemoteFile(BaseModel):
 
 
 class ChannelSpec(BaseModel):
-    """One scalar signal: ``<placement>.<modality>.<axis>``, e.g. ``wrist_right.acc.x``."""
+    """One scalar signal: ``<placement>.<modality>.<axis>``, e.g. ``wrist_right.acc.x``.
+
+    * placement: a body site, optionally with a side (``wrist``, ``wrist_right``, ``thigh_dominant``), or a site
+      added with :func:`~har_datasets.core.vocabulary.register_site` (a room such as ``kitchen``);
+    * modality: a sensor or derived signal from the vocabulary (``acc``, ``gyro``, ``acc_body``, ..., or one added
+      with :func:`~har_datasets.core.vocabulary.register_modality`), or one of them followed by ``_<suffix>``
+      (``acc_lp``), as named by a step's ``into``;
+    * axis: ``x``, ``y``, ``z`` for tri-axial sensors, or a derived axis (``norm``, ``dx``, ``vertical``, ``pitch``,
+      ...), a lead (``lead1``), or ``value`` for a single-valued sensor.
+    """
 
     model_config = ConfigDict(frozen=True)
 
@@ -39,9 +48,11 @@ class ChannelSpec(BaseModel):
     @field_validator("modality")
     @classmethod
     def _modality(cls, v: str) -> str:
-        """Check the modality is in the vocabulary."""
-        if v not in MODALITIES:
-            raise ValueError(f"Unknown modality {v!r}; expected one of {sorted(MODALITIES)}")
+        """Check the modality is in the vocabulary, or derives from one that is (``acc_lp``)."""
+        try:
+            get_modality(v)
+        except KeyError as err:
+            raise ValueError(err.args[0]) from None
         return v
 
     @property
@@ -59,6 +70,11 @@ class ChannelSpec(BaseModel):
         """Body side (``left``, ``right``, ``dominant``, ...) or None."""
         return parse_placement(self.placement)[1]
 
+    @property
+    def kind(self) -> ModalityKind:
+        """What the channel is (``"vector"``, ``"scalar"`` or ``"binary"``), from its modality's vocabulary entry."""
+        return get_modality(self.modality).kind
+
     def __str__(self) -> str:
         return self.name
 
@@ -73,7 +89,7 @@ def imu(
     units = units or {}
     axes = tuple(axes)
     return [
-        ChannelSpec(placement=placement, modality=m, axis=a, unit=units.get(m, MODALITIES[m]))
+        ChannelSpec(placement=placement, modality=m, axis=a, unit=units.get(m) or get_modality(m).unit)
         for m in modalities
         for a in axes
     ]
@@ -97,6 +113,9 @@ class DatasetInfo(BaseModel):
     channels: tuple[ChannelSpec, ...]
     #: native label (as a string) -> canonical activity; None marks samples as unlabelled
     labels: dict[str, str | None]
+    #: label tracks besides the activity, e.g. the room: task name -> native label (as a string) -> class, None marks
+    #: samples as unlabelled (``{"location": {"1": "kitchen", "0": None}}``); see ``HARDataset.tasks``
+    tasks: dict[str, dict[str, str | None]] = Field(default_factory=dict)
     files: tuple[RemoteFile, ...]
     #: named predefined splits: split name -> subjects held out for testing
     splits: dict[str, tuple[str, ...]] = Field(default_factory=dict)

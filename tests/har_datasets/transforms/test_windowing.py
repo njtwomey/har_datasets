@@ -81,3 +81,35 @@ def test_multiscale_pad_and_labels(dataset):
         make_multiscale_windows(dataset, 1.0, [1, 10], label_scale="3s")
     with pytest.raises(ValueError, match="distinct"):
         make_multiscale_windows(dataset, 1.0, [1, 1.0])
+
+
+@pytest.mark.parametrize("label", ["mode", "center"])
+def test_windows_label_every_task_by_the_same_rule(multitask, label):
+    w = multitask.window(2.0, 1.0, label=label, keep_unlabelled=True)
+    direct = multitask.task("location").window(2.0, 1.0, label=label, keep_unlabelled=True)
+    np.testing.assert_array_equal(w.tasks["location"].y, direct.y)
+    np.testing.assert_allclose(w.tasks["location"].purity, direct.purity)
+    np.testing.assert_array_equal(direct.tasks["activity"].y, w.y)
+    assert w.tasks["location"].classes == ("hall", "kitchen", "lounge")
+
+
+def test_the_target_decides_which_windows_are_kept(multitask):
+    by_activity = multitask.window(2.0, 1.0)
+    assert (by_activity.y != "").all() and (by_activity.tasks["location"].y == "").any()  # running: no room
+    by_room = multitask.task("location").window(2.0, 1.0)
+    assert (by_room.y != "").all() and (by_room.tasks["activity"].y == "").any()  # a room, no activity
+    pure = multitask.task("location").window(2.0, 1.0, min_purity=1.0)  # windows in the lounge span two activities
+    assert (pure.purity == 1.0).all() and (pure.tasks["activity"].purity < 1.0).any()
+
+
+def test_multiscale_windows_label_every_task(multitask):
+    from har_datasets.transforms import make_multiscale_windows
+
+    w = make_multiscale_windows(multitask, 1.0, [1, 4], keep_unlabelled=True)
+    direct = make_multiscale_windows(multitask.task("location"), 1.0, [1, 4], keep_unlabelled=True)
+    np.testing.assert_array_equal(w.tasks["location"].y, direct.y)
+    np.testing.assert_allclose(w.tasks["location"].purity, direct.purity)
+    long = w.view("4s").task("location")
+    assert long.scale == "4s" and (long.y != "").all() and long.X.shape[2] == 200
+    kept = make_multiscale_windows(multitask, 1.0, [1, 4], label="anchor")
+    assert (kept.y != "").all() and len(kept.tasks["location"].y) == len(kept)

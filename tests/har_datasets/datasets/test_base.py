@@ -22,3 +22,39 @@ def test_builder_rejects_bad_data(home):
 
     with pytest.raises(KeyError, match="native labels"):
         UnknownLabel(home=home).build()
+
+
+def test_builder_encodes_tasks(home):
+    from tests.conftest import MultiTaskBuilder, SyntheticBuilder
+
+    def session(**tasks):
+        return hd.RawSession(subject="0", data=np.zeros((10, 9)), labels=["1"] * 10, tasks=tasks)
+
+    class Undeclared(SyntheticBuilder):
+        def generate_sessions(self, root):
+            yield session(location=["h"] * 10)
+
+    with pytest.raises(KeyError, match=r"not declared in info\.tasks"):
+        Undeclared(home=home).build()
+
+    class UnknownRoom(MultiTaskBuilder):
+        def generate_sessions(self, root):
+            yield session(location=["x"] * 10)
+
+    with pytest.raises(KeyError, match="native location labels"):
+        UnknownRoom(home=home).build()
+
+    class WrongLength(MultiTaskBuilder):
+        def generate_sessions(self, root):
+            yield session(location=["h"] * 5)
+
+    with pytest.raises(ValueError, match="location labels"):
+        WrongLength(home=home).build()
+
+    class NoRooms(MultiTaskBuilder):
+        def generate_sessions(self, root):
+            yield session()
+
+    ds = NoRooms(home=home).build()
+    assert ds.tasks == {"location": ("hall", "kitchen", "lounge")}
+    assert (ds.sessions[0].tasks["location"] == -1).all()

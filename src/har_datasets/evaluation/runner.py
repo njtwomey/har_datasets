@@ -1,4 +1,7 @@
-"""Run an estimator through an evaluation protocol and record everything (see :mod:`.report`)."""
+"""Run an estimator through an evaluation protocol and record everything (see :mod:`.report`).
+
+:func:`fit` fits a model on all of a set of windows instead, to predict new ones (:class:`Fitted`).
+"""
 
 from __future__ import annotations
 
@@ -33,6 +36,7 @@ from sklearn.pipeline import Pipeline
 
 from har_datasets.core.cache import Cache, derive
 from har_datasets.core.component import Component, to_json_value
+from har_datasets.core.dataset import ACTIVITY
 from har_datasets.core.persistence import read_manifest
 from har_datasets.core.types import FloatArray, Split
 from har_datasets.core.windows import Windows
@@ -145,7 +149,7 @@ class Evaluation:
             {
                 "fold": f.fold, "test_subjects": ",".join(f.test_subjects), "n_train": f.n_train, "n_test": f.n_test,
                 "fit_seconds": f.fit_seconds, "predict_seconds": f.predict_seconds,
-                "best_params": f.best_params, **f.report.flat(),
+                "best_params": f.best_params, "best_inner_score": f.best_inner_score, **f.report.flat(),
             }
             for f in self.report.folds
         ]  # fmt: skip
@@ -379,7 +383,7 @@ def _provenance(
 ) -> Provenance:
     return Provenance(
         dataset=windows.dataset, n_windows=len(windows), windows=windows.fingerprint,
-        recipe=cast("JsonValue", json.loads(windows.recipe)) if windows.recipe else None,
+        recipe=cast("JsonValue", json.loads(windows.recipe)) if windows.recipe else None, task=windows.target,
         features=_describe_features(features), model=_describe(estimator), data_key=data_key, versions=_versions(),
         created=datetime.now(UTC).isoformat(timespec="seconds"),
     )  # fmt: skip
@@ -598,6 +602,148 @@ def fit_evaluate(
     return _finish(name, classes, results, _provenance(windows, features, estimator, data_key))
 
 
+@dataclass(repr=False)
+class Fitted:
+    """A model fitted on all of a set of windows, to predict others: another dataset, or new data without labels.
+
+    Made by :func:`fit`. :meth:`predict` gives every window's predicted label and class probabilities;
+    :meth:`evaluate` scores windows that have labels, with the same complete report as :func:`fit_evaluate` (one
+    fold, trained on one set of windows and tested on the other).
+
+    Attributes:
+        estimator: The fitted estimator (a pipeline with the feature extractor, when ``features`` was given).
+        classes: The classes it was trained on.
+        channels: The channel names it expects, in order.
+        length: Samples per window it expects.
+        dataset: The dataset it was trained on.
+        train_subjects: The subjects it was trained on.
+        n_train: Number of training windows.
+        fit_seconds: Time taken to fit.
+        best_params: The tuned parameters (with ``grid_search``), else None.
+        best_inner_score: Their subject-wise inner score, else None.
+        task: The task it predicts (the training windows' ``target``); windows with several tasks are scored on it.
+    """
+
+    estimator: Classifier
+    classes: tuple[str, ...]
+    channels: tuple[str, ...]
+    length: int
+    dataset: str
+    train_subjects: list[str]
+    n_train: int
+    fit_seconds: float
+    best_params: dict[str, JsonValue] | None = None
+    best_inner_score: float | None = None
+    features: object = None
+    task: str = ACTIVITY
+
+    def __repr__(self) -> str:
+        name = type(self.estimator).__name__
+        task = "" if self.task == ACTIVITY else f", task={self.task!r}"
+        return f"Fitted({name} on {self.dataset}: {self.n_train} windows, classes={len(self.classes)}{task})"
+
+    def _check(self, windows: Windows) -> None:
+        if tuple(windows.channel_names) != self.channels or windows.X.shape[2] != self.length:
+            raise ValueError(
+                f"Incompatible windows: the model expects channels {list(self.channels)} with {self.length} samples, "
+                f"got {list(windows.channel_names)} with {windows.X.shape[2]}; harmonise the datasets first"
+            )
+
+    def _run(self, windows: Windows, classes: list[str]) -> tuple[pd.DataFrame, float]:
+        self._check(windows)
+        t0 = time.perf_counter()
+        sequences = windows.sequences if _sequence_model(self.estimator) else None
+        pred, proba = _predict(self.estimator, windows.X, classes, sequences)
+        seconds = time.perf_counter() - t0
+        return _prediction_frame(windows, np.arange(len(windows)), pred, proba, classes, 0), seconds
+
+    def predict(self, windows: Windows) -> pd.DataFrame:
+        """Every window's prediction: ``index, subject, session, start, y_true, y_pred`` and ``proba__<class>``.
+
+        ``y_true`` is the window's label as given (``""`` for unlabelled windows), for the model's :attr:`task` when the
+        windows have it; probabilities are there when the model has ``predict_proba``.
+
+        Raises:
+            ValueError: If the windows do not have the channels and length the model was trained on.
+        """
+        if self.task in windows.task_names:
+            windows = windows.task(self.task, labelled=False)
+        frame, _ = self._run(windows, list(self.classes))
+        return frame.drop(columns="fold")
+
+    def evaluate(self, windows: Windows) -> Evaluation:
+        """Predict labelled windows and score them: an :class:`Evaluation` with one fold (strategy ``"transfer"``).
+
+        Windows with several tasks are scored on the model's :attr:`task` (those labelled for it).
+
+        Raises:
+            ValueError: If the windows do not have the channels and length the model was trained on.
+            KeyError: If the windows have no labels for the model's task.
+        """
+        windows = windows.task(self.task)
+        classes = sorted(set(self.classes) | set(windows.y.tolist()))
+        frame, seconds = self._run(windows, classes)
+        proba_cols = [f"{PROBA_PREFIX}{c}" for c in classes]
+        proba = frame[proba_cols].to_numpy(dtype=np.float64) if all(c in frame for c in proba_cols) else None
+        fold = FoldReport(
+            fold=0, train_subjects=self.train_subjects, test_subjects=sorted(set(windows.subjects.tolist())),
+            n_train=self.n_train, n_test=len(windows), fit_seconds=self.fit_seconds, predict_seconds=seconds,
+            train_dataset=self.dataset, test_dataset=windows.dataset, best_params=self.best_params,
+            best_inner_score=self.best_inner_score,
+            report=_with_segments(compute_report(windows.y, frame["y_pred"].to_numpy(), proba, classes), frame),
+        )  # fmt: skip
+        features = cast("FeatureSpec | None", self.features)
+        return _finish("transfer", classes, [(fold, frame)], _provenance(windows, features, self.estimator, None))
+
+
+def fit(
+    windows: Windows,
+    model: Classifier,
+    *,
+    features: str | FeatureSet | Component | TransformerMixin | None = None,
+    grid_search: ParamGrid | None = None,
+    inner_splits: int = 3,
+    n_iter: int | None = None,
+    scoring: str = "f1_macro",
+) -> Fitted:
+    """Fit a model on all of ``windows`` (their labelled ones), to predict other windows with.
+
+    The counterpart of :func:`fit_evaluate` for deployment: no test subjects are held out, so the model learns
+    from everyone. Predict new windows with ``fitted.predict(windows)`` (labels and class probabilities), or
+    score another labelled dataset with ``fitted.evaluate(windows)``.
+
+    Args:
+        windows: Training windows.
+        model: Any scikit-learn compatible classifier.
+        features: As in :func:`fit_evaluate`: a preset name, a FeatureSet, a Component or a transformer (fitted
+            here, on these windows).
+        grid_search: As in :func:`fit_evaluate`: tuned by subject-wise cross-validation on these windows.
+        inner_splits: Subject-wise folds for tuning.
+        n_iter: Randomised search candidates (instead of the full grid).
+        scoring: Inner selection metric.
+
+    Returns:
+        A :class:`Fitted` model.
+
+    Example:
+        >>> fitted = hd.fit(uci, model, features="hand_crafted")  # doctest: +SKIP
+        >>> fitted.predict(new_windows)[["y_pred", "proba__walking"]]  # doctest: +SKIP
+    """
+    windows = windows.labelled()
+    transformer = None if features is None else _as_transformer(features, windows)
+    est = clone(_assemble(model, transformer, grid_search, inner_splits, n_iter, scoring))
+    t0 = time.perf_counter()
+    _fit(est, windows.X, windows, slice(None))
+    seconds = time.perf_counter() - t0
+    best_params, best_score = _search_outcome(est)
+    return Fitted(
+        estimator=est, classes=tuple(sorted(set(windows.y.tolist()))), channels=tuple(windows.channel_names),
+        length=int(windows.X.shape[2]), dataset=windows.dataset, train_subjects=sorted(set(windows.subjects.tolist())),
+        n_train=len(windows), fit_seconds=seconds, best_params=best_params, best_inner_score=best_score,
+        features=features, task=windows.target,
+    )  # fmt: skip
+
+
 def fit_evaluate_transfer(
     train: Windows,
     test: Windows,
@@ -610,6 +756,8 @@ def fit_evaluate_transfer(
     scoring: str = "f1_macro",
 ) -> Evaluation:
     """Train on one set of windows (e.g. dataset A) and test on another (dataset B).
+
+    The same as ``fit(train, model, ...).evaluate(test)`` (see :func:`fit`).
 
     Args:
         train: Training windows.
@@ -630,20 +778,8 @@ def fit_evaluate_transfer(
     if train.X.shape[1:] != test.X.shape[1:]:
         raise ValueError(f"Incompatible shapes {train.X.shape} vs {test.X.shape}; harmonise the datasets first")
     logger.info("Transfer {} -> {}", train.dataset, test.dataset)
-    classes = sorted(set(train.y.tolist()) | set(test.y.tolist()))
-    transformer = None if features is None else _as_transformer(features, train)
-    est = clone(_assemble(model, transformer, grid_search, inner_splits, n_iter, scoring))
-    t0 = time.perf_counter()
-    _fit(est, train.X, train, slice(None))
-    t1 = time.perf_counter()
-    pred, proba = _predict(est, test.X, classes, test.sequences if _sequence_model(est) else None)
-    t2 = time.perf_counter()
-    frame = _prediction_frame(test, np.arange(len(test)), pred, proba, classes, 0)
-    best_params, best_score = _search_outcome(est)
-    fold = FoldReport(
-        fold=0, train_subjects=sorted(set(train.subjects.tolist())), test_subjects=sorted(set(test.subjects.tolist())),
-        n_train=len(train), n_test=len(test), fit_seconds=t1 - t0, predict_seconds=t2 - t1,
-        train_dataset=train.dataset, test_dataset=test.dataset, best_params=best_params, best_inner_score=best_score,
-        report=_with_segments(compute_report(test.y, pred, proba, classes), frame),
+    fitted = fit(
+        train, model, features=features, grid_search=grid_search, inner_splits=inner_splits, n_iter=n_iter,
+        scoring=scoring,
     )  # fmt: skip
-    return _finish("transfer", classes, [(fold, frame)], _provenance(test, features, est, None))
+    return fitted.evaluate(test)

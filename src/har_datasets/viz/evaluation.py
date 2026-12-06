@@ -191,6 +191,45 @@ def plot_folds(result: Evaluation | EvaluationReport, metric: str = "f1_macro", 
     return ax
 
 
+def plot_subjects(
+    results: Evaluation | Mapping[str, Evaluation], metric: str = "f1_macro", *, ax: Axes | None = None
+) -> Axes:
+    """Every test subject's score, worst to best: how differently a model works for different people.
+
+    Scores are recomputed per subject from the out-of-fold predictions (see
+    :func:`~har_datasets.evaluation.scores`), so this works for any strategy. Several results (``{name: result}``,
+    tested on the same subjects) are drawn as one series each, with subjects ordered by the first. A single
+    result also shows its mean over folds as a line.
+    """
+    from har_datasets.evaluation.compare import LOWER_IS_BETTER, scores
+
+    single = isinstance(results, Evaluation)
+    named: dict[str, Evaluation] = {"result": results} if isinstance(results, Evaluation) else dict(results)
+    table = scores(named, metric, unit="subject")
+    wide = table.pivot(index="block", columns="method", values="score")
+    first = next(iter(named))
+    wide = wide.sort_values(first, ascending=metric not in LOWER_IS_BETTER)
+    xs = np.arange(len(wide))
+    ax = new_axes(ax, (max(6.0, 0.3 * len(wide) + 2), 3.4))
+    if single:
+        mean = named[first].report.across_folds[metric].mean
+        if mean is not None:
+            ax.axhline(mean, color=AXIS, linewidth=2, zorder=1)
+            ax.text(xs[-1] + 0.4, mean, "mean over folds", color=INK_SECONDARY, fontsize="small", ha="right",
+                    va="bottom")  # fmt: skip
+    for k, name in enumerate(named):
+        ax.scatter(xs, wide[name].to_numpy(), s=40, color=SERIES[k % len(SERIES)], edgecolors=SURFACE,
+                   linewidths=1, zorder=3, label=name)  # fmt: skip
+    ax.set_xticks(xs, [str(s) for s in wide.index], rotation=90 if len(wide) > 30 else 0)
+    order = "" if single else f", ordered by {first}"
+    ax.set_xlabel(f"subject (worst to best{order})")
+    ax.set_ylabel(metric)
+    pad = None if single else legend_above(ax)
+    style_axes(ax)
+    title(ax, f"{metric} of every test subject", pad=pad)
+    return ax
+
+
 def plot_comparison(
     results: Mapping[str, Evaluation | EvaluationReport], metric: str = "f1_macro", *, ax: Axes | None = None
 ) -> Axes:

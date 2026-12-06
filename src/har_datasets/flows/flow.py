@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any, Literal
 
+import pandas as pd
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -136,6 +137,36 @@ class Flow(BaseModel):
             keys.append(derive(keys[-1], step))
         keys.append(derive(keys[-1], self.window))
         return keys
+
+    def trace(self, ds: HARDataset, cache: Cache | None = None) -> pd.DataFrame:
+        """What every step does to the channels: one row for the input, then one per step.
+
+        Columns: ``step`` (its kind), ``channels`` (how many after it), ``added`` and ``removed`` (channel names),
+        ``fs`` and ``sessions``. A step that only changes values adds and removes nothing.
+
+        Args:
+            ds: Input dataset.
+            cache: Optional cache: step results already computed are reused, new ones stored (as :meth:`transform`).
+
+        Returns:
+            The trace, one row per step.
+        """
+        keys = self.fingerprints(ds.fingerprint) if cache is not None and ds.fingerprint is not None else None
+        rows = [{"step": "(input)", "channels": len(ds.channels), "added": [], "removed": [], "fs": ds.fs,
+                 "sessions": len(ds.sessions)}]  # fmt: skip
+        for i, step in enumerate(self.steps):
+            before = ds.channel_names
+            hit = cache.get_dataset(keys[i + 1]) if cache is not None and keys is not None else None
+            ds = hit if hit is not None else step.apply(ds)
+            if cache is not None and hit is None:
+                cache.put_dataset(ds)
+            rows.append({
+                "step": step.kind, "channels": len(ds.channels),
+                "added": [c for c in ds.channel_names if c not in before],
+                "removed": [c for c in before if c not in ds.channel_names],
+                "fs": ds.fs, "sessions": len(ds.sessions),
+            })  # fmt: skip
+        return pd.DataFrame(rows)
 
     def transform(self, ds: HARDataset, cache: Cache | None = None) -> HARDataset:
         """Apply the steps (without windowing).

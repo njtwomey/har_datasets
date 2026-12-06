@@ -41,3 +41,58 @@ def test_labelled_end_and_concat(dataset):
     both = concat_windows([lab, lab], "two")
     assert len(both) == 2 * len(lab) and both.dataset == "two" and both.fingerprint is None
     assert len(np.unique(both.sequences[:, 0])) == 2 * len(np.unique(lab.sequences[:, 0]))
+
+
+def test_task_selects_what_to_learn(multitask, tmp_path):
+    from har_datasets.core.windows import Windows
+
+    w = multitask.window(2.0, 1.0).with_fingerprint("fp", '{"source": "x"}')
+    assert w.target == "activity" and w.task_names == ("activity", "location")
+    assert (w.y != "").all() and (w.tasks["location"].y == "").any()  # running is labelled, its room is not
+    loc = w.task("location")
+    assert loc.target == "location" and (loc.y != "").all() and len(loc) < len(w)
+    assert loc.classes == ("hall", "kitchen", "lounge") and set(loc.tasks) == {"activity"}
+    assert loc.fingerprint not in (None, "fp") and loc.recipe == w.recipe
+    assert "target='location'" in repr(loc)
+    every = w.task("location", labelled=False)
+    assert len(every) == len(w) and every.fingerprint not in (None, "fp", loc.fingerprint)
+    np.testing.assert_array_equal(every.y, w.tasks["location"].y)
+    np.testing.assert_array_equal(every.purity, w.tasks["location"].purity)
+    np.testing.assert_array_equal(every.tasks["activity"].y, w.y)
+    np.testing.assert_array_equal(every.task("activity", labelled=False).y, w.y)
+    assert w.task("activity") is w
+    sub = loc[np.arange(3)]
+    assert sub.target == "location" and len(sub.tasks["activity"].y) == 3
+    with pytest.raises(KeyError, match="No task"):
+        w.task("room")
+    back = Windows.load(loc.save(tmp_path / "loc.npz"))
+    assert back.target == "location" and back.fingerprint == loc.fingerprint and back.classes == loc.classes
+    t, u = back.tasks["activity"], loc.tasks["activity"]
+    np.testing.assert_array_equal(t.y, u.y)
+    np.testing.assert_array_equal(t.purity, u.purity)
+    assert t.classes == u.classes
+
+
+def test_windows_saved_before_tasks_still_load(windows, tmp_path):
+    from har_datasets.core.windows import Windows
+
+    path = windows.save(tmp_path / "w.npz")
+    with np.load(path) as z:
+        old = {k: z[k] for k in z.files if k != "target" and not k.startswith("task")}
+    np.savez(tmp_path / "old.npz", **old)
+    w = Windows.load(tmp_path / "old.npz")
+    assert w.target == "activity" and w.tasks == {}
+    np.testing.assert_array_equal(w.y, windows.y)
+
+
+def test_concat_windows_keeps_every_task(windows, multitask):
+    from har_datasets.core.windows import concat_windows
+
+    w = multitask.window(2.0, 1.0)
+    both = concat_windows([windows, w], "both")
+    assert set(both.tasks) == {"location"} and len(both.tasks["location"].y) == len(both)
+    assert (both.tasks["location"].y[: len(windows)] == "").all()
+    assert both.tasks["location"].classes == ("hall", "kitchen", "lounge")
+    assert len(both.task("location")) == len(w.task("location"))
+    with pytest.raises(ValueError, match="tasks"):
+        concat_windows([w, w.task("location")], "x")

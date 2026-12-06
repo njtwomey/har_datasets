@@ -69,6 +69,7 @@ result.save(hd.results_dir("pamap2_sgd"))  # .data_caches/results/pamap2_sgd/{re
 | [`opportunity_gestures`](docs/datasets.md#opportunity_gestures) | 2010 | 4 | 30 | ankle_left, ankle_right, forearm_left, forearm_right, hip, knee_right, upper_arm_left, upper_arm_right, upper_back, wrist_left | acc, gyro, mag | 17 |
 | [`pamap2`](docs/datasets.md#pamap2) | 2012 | 9 | 100 | ankle_dominant, chest, wrist_dominant | acc, gyro, hr, mag, temp | 18 |
 | [`realdisp`](docs/datasets.md#realdisp) | 2012 | 17 | 50 | forearm_left, forearm_right, shin_left, shin_right, thigh_left, thigh_right, upper_arm_left, upper_arm_right, upper_back | acc, gyro, mag | 33 |
+| [`sphere_challenge`](docs/datasets.md#sphere_challenge) | 2016 | 10 | 20 | bath, bed1, bed2, hall, kitchen, kitchen_ap, living, lounge_ap, stairs, study, study_ap, toilet, upstairs_ap, wrist_dominant | acc, pir, rssi, video_2d, video_3d, video_in_view | 20 |
 | [`uci_har`](docs/datasets.md#uci_har) | 2016 | 30 | 50 | waist | acc, gyro | 12 |
 | [`usc_had`](docs/datasets.md#usc_had) | 2012 | 14 | 100 | hip_right | acc, gyro | 12 |
 | [`vtt_coniot`](docs/datasets.md#vtt_coniot) | 2022 | 13 | 100 | hip, upper_arm_nondominant, upper_back_nondominant | acc, gyro, mag | 16 |
@@ -93,12 +94,41 @@ load(name) ─► HARDataset ─► Step ─► Step ─► ... ─► Window �
 | purpose | steps |
 |---|---|
 | channels | `Select`, `Exclude`, `Rename`, `Union` (branches whose channels are concatenated) |
-| sessions and labels | `Filter` (subjects, metadata, minimum duration), `Relabel`, `Trim`, `DropUnlabelled` |
+| sessions and labels | `Filter` (subjects, metadata, minimum duration), `Relabel`, `Trim`, `DropUnlabelled`, `Task` (which label track is the target, see below) |
 | cleaning | `Interpolate`, `Clip`, `MedianFilter` |
 | resampling and filtering | `Resample`, `Lowpass`, `Highpass`, `Bandpass`, `Detrend` |
 | scaling | `Normalise` (z-score / robust / min-max, per session or per subject) |
 | derived signals | `SeparateGravity`, `AddMagnitude`, `AddJerk`, `VerticalHorizontal` (gravity-aligned), `AddTilt` |
+| orientation | `Rotate`, `RandomRotation`, `Align` (every sensor of a device turned together; see below) |
 | anything else | `Apply(function="my_pkg.module:fn", params={...})`, which calls any importable `fn(ds, **params)` |
+
+**Channel names.** Every channel is `<placement>.<modality>.<axis>` (`wrist_right.acc.x`). Steps either keep the
+names and change the values (resampling, filters, `Normalise`, `Clip`), keep or drop channels, add axes
+(`AddMagnitude` → `wrist.acc.norm`, `AddJerk` → `wrist.acc.dx`), or add modalities (`SeparateGravity` →
+`acc_body` + `acc_grav`, `AddTilt` → `tilt.pitch`); each step's docstring says which under *Channels*. The
+in-place steps take `into` to keep their input and write the output to new channels, e.g.
+`Lowpass(cutoff=1, modalities=["acc"], into="acc_lp")` or `into="{modality}_lp"` (a known modality followed by
+`_<suffix>`), and `SeparateGravity` takes `body=` and `gravity=`. `flow.trace(ds)` lists what every step of a
+flow added and removed. `notebooks/02a_channel_names.ipynb` walks through all of it.
+
+**Custom modalities and sites.** The built-in modalities (`acc`, `gyro`, `ecg`, ...) and sites cover worn
+sensors. A dataset with other sensors registers its own where it is defined, without editing the vocabulary:
+`hd.register_modality("pir", "1", kind="binary", description="passive infrared motion sensor")`,
+`hd.register_site("kitchen", description="room: kitchen")`. The kind (`vector`, `scalar` or `binary`) tells
+steps how to treat a modality: filters, `Normalise` and `Clip` skip binary channels unless their modality is
+named, and `Resample` keeps them 0 or 1. Registered names then work like built-in ones in `Select`, `Exclude`,
+`into=` and the plots. `sphere_challenge` registers RSSI, PIR and video features this way, and
+`notebooks/11_custom_modalities.ipynb` adds a modality, a transform and a feature extractor of its own.
+
+**Device orientation.** Wearing a device differently turns all its sensors by one rotation, so
+`har_datasets.transforms.orientation.rotate` (and the `Rotate` step) turns every vector of a placement together:
+accelerometer, gyroscope, magnetometer and what is derived from them. Mirrors are refused, and
+`gyro_agreement(ds, placement)` checks that a dataset's sensors share a frame. `align(target, reference, by=...)`
+estimates a rotation per session, subject or dataset, into another dataset's frame or the one the target's groups
+share, from moments of the accelerometer and gyroscope; it returns an `Alignment` that `.apply`s to datasets or
+windows (pools included). `RandomRotation` and `Align` do the same inside a flow. Proof of concept in
+`notebooks/10_alignment.ipynb`: random rotations of `uci_har` are undone, and a model trained on `uci_har` goes
+from 0.08 to 0.62 macro F1 on `hhar` once `hhar` is aligned to it.
 
 **Standard flows** are available by name: `get_flow("standard")` (acc + gyro, 50 Hz, 2.56 s / 50%),
 `acc_only`, `body_gravity`, `orientation_invariant`, `coarse` (coarse labels for cross-dataset work), `multiscale` (a 1 s ticker with
@@ -221,6 +251,37 @@ lodo = hd.fit_evaluate(pool.model_copy(update={"classes": "common"})().labelled(
 * Harmonising covers units, sampling rates, sites and labels, but not sensor orientation. Wrist axes differ
   between datasets, and in `notebooks/09_pooled_data.ipynb` neither pre-training on the pool nor training on
   other datasets (`lodo`) does well.
+
+## Several tasks per recording
+
+Some datasets label more than the activity. The SPHERE challenge, for instance, also records which room the
+participant is in. Each extra label track is a *task*, labelled per sample next to the activity and kept aligned
+by every step (resampling, trimming, cutting out unlabelled stretches, pooling). One task is the *target*: the
+activity, unless you choose another. Windows get labels for every task by the same rule; `y` holds the target's,
+and `windows.task(name)` switches to another:
+
+```python
+ds.task_names                        # ("activity", "location")
+w = flow(ds)                         # y: the activity; w.tasks["location"].y: the room of each window
+rooms = w.task("location")           # y: the room, keeping only windows that have one
+hd.fit_evaluate(rooms, model, features="hand_crafted")
+results = hd.fit_evaluate_tasks(w, model, features="hand_crafted")  # {"activity": Evaluation, "location": ...}
+```
+
+* The target decides which windows a flow keeps (`keep_unlabelled`, `min_purity`), so the windows above are
+  those with an activity label. To keep every window with a room, start the flow with `Task(name="location")`,
+  or window with `keep_unlabelled=True` and then select the task.
+* `ds.task("location")` does the same for a dataset: `class_durations()`, `relabel()`, `DropUnlabelled` and
+  `hd.viz.plot_labels` then work on rooms. `Relabel(task="location", mapping={"bed1": "bedroom", "bed2": "bedroom"})`
+  merges rooms and leaves the target alone.
+* `windows.task(...)` has a fingerprint of its own, so features and models are cached per task.
+  `fit_evaluate_tasks` uses the same folds for every task.
+* A fitted model remembers its task: `hd.fit(rooms, model).evaluate(test)` scores the room even when the target
+  of `test` is the activity. Reports record the task in `provenance.task`.
+* Each task gets its own model; models that predict several tasks jointly are not built in.
+* A builder declares extra tasks in `DatasetInfo.tasks` (`{"location": {native_label: room, ...}}`) and yields
+  `RawSession(..., tasks={"location": labels_per_sample})`. Datasets with only the activity are stored and cached
+  exactly as before.
 
 ## Caching
 
@@ -390,9 +451,10 @@ r = hd.fit_evaluate(windows, crf, features="hand_crafted", strategy=folds)
 * They are ordinary scikit-learn classifiers whose `fit` / `predict` also take `sequences=`
   (`windows.sequences`: each window's recording and start time). `fit_evaluate` passes it to any model whose
   `fit` accepts it, so folds, caching and comparisons work unchanged.
-* `notebooks/07_sequence_models.ipynb` compares them on a scripted dataset (`mhealth`) and a free-living one
-  (`harth`). On `harth`, plain HMM smoothing beats the learned CRF, which over-smooths short activities, so
-  compare against `second="hmm"`.
+* `notebooks/07_sequence_models.ipynb` compares them on a scripted dataset with postural transitions (`uci_har`,
+  12 activities) and a free-living one (`harth`). On `uci_har` every smoother helps, the transitions most. On
+  `harth`, plain HMM smoothing beats the learned CRF, which over-smooths short activities, so compare against
+  `second="hmm"`.
 
 ## Evaluation and results
 
@@ -411,6 +473,14 @@ r = hd.fit_evaluate(windows, crf, features="hand_crafted", strategy=folds)
   b = hd.fit_evaluate(windows_b, model, features="hand_crafted", strategy=a.fold_subjects)
   ```
 * **Validation is nested.** Tuning and early stopping only ever see the training fold, split by subject.
+* **Fit once, predict anything.** `fitted = hd.fit(windows, model, features=...)` trains on all the windows (tuned
+  by subject with `grid_search=`); `fitted.predict(new_windows)` gives every window's label and class
+  probabilities, labelled or not, and `fitted.evaluate(other)` the same complete report as `fit_evaluate`.
+* **Transfer.** `hd.fit_evaluate_transfer(train, test, model)` (`hd.fit(train, ...).evaluate(test)`) trains on one
+  set of windows (dataset A) and tests on another (dataset B); a `Pool` with `strategy="lodo"` holds out each
+  dataset in turn.
+* **Per subject.** `hd.evaluation.scores(results, metric, unit="subject")` recomputes any metric per test subject
+  from the saved predictions, whatever the strategy; `viz.plot_subjects(result)` draws them, worst to best.
 * **Everything is measured once and stored.** `fit_evaluate` returns an `Evaluation`. It holds a typed
   `EvaluationReport` (pydantic, written as `results.json`) and every out-of-fold prediction with class
   probabilities (`predictions.parquet`). You look results up instead of recomputing them:
@@ -454,6 +524,10 @@ NaN. Macro and weighted averages run over the classes present in the true labels
 (segment metrics: per-window scores cannot tell flickering predictions from slightly late ones). Reports
 written before provenance and segments existed (schema version 1) still load.
 
+`notebooks/04_predictions.ipynb` goes through everything one evaluation measures;
+`notebooks/04a_ways_of_evaluating.ipynb` compares strategies, shows what a window-level (leaky) split does,
+tunes inside the folds and transfers a model between two datasets.
+
 ### Comparing methods statistically
 
 `hd.compare` tests whether differences are real. It covers one model in different settings, several models on
@@ -486,13 +560,15 @@ optional `ax` and returns it (or a figure), so plots drop into your own layouts.
 ```python
 from har_datasets import viz
 
-viz.plot_session(ds, session=0, duration=120)        # signals over the activity timeline
+viz.plot_session(ds, session=0, duration=120)        # every channel, one subplot per sensor, over the activity timeline
+viz.plot_session(ds, subplots="modality")            # or one per modality / placement / channel, or None: one plot
 viz.plot_class_durations(ds)                         # labelled time per activity
 viz.plot_window(w, index=500)                        # every time scale of a multi-scale row, one time axis
 viz.plot_embedding(F, w.y, classes=w.classes)        # PCA / t-SNE of features, one panel per activity
 viz.plot_confusion(result)                           # row-normalised contingency table
 viz.plot_reliability(result)                         # calibration, with windows per confidence bin
 viz.plot_per_class(result, "f1")                     # mean ± sd over folds, best first
+viz.plot_subjects(result)                            # every test subject's score, worst to best
 viz.plot_comparison({"1 s": a, "1 s + 5 s + 20 s": b})
 viz.plot_class_delta(a, b, labels=("1 s", "1 s + 5 s + 20 s"))   # which activities gained or lost
 viz.plot_timeline({"logistic": a, "two-stage CRF": b})          # true and predicted activities over time
@@ -539,6 +615,15 @@ make help         # everything else
 
 Tests mirror the source tree (`tests/har_datasets/features/test_wavelets.py` tests
 `src/har_datasets/features/wavelets.py`). Tests that download real data are opt-in: `make test-network`.
+
+Before merging into `master` or releasing, also run `make test-notebooks`. It runs every notebook in
+`notebooks/` and fails on any error, on a notebook that runs past its time budget, or on output that shows a local
+path. The notebooks are run in memory and never saved, so their committed outputs don't change. They do use your
+data home: missing datasets are downloaded, and flows, features, models and results are cached there. With the
+datasets prepared and the caches warm, the whole set takes about 40 minutes. Budgets are in
+`tests/test_notebooks.py`; `HAR_NOTEBOOK_BUDGET_SCALE=3` allows three times as long, e.g. for a cold cache.
+`make test-notebooks NB=alignment` runs only the notebooks whose names match. `make notebooks` re-runs them and
+saves the new outputs.
 
 ## License
 

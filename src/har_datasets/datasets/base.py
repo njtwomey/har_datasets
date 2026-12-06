@@ -32,12 +32,23 @@ class RawSession:
     ``data`` columns must follow ``info.channels`` order (or be a DataFrame with those column names),
     be in canonical units and contain no NaNs. ``labels`` are *native* labels whose string form is a
     key of ``info.labels``.
+
+    ``tasks`` holds the native labels of other tasks, one per sample like ``labels``, by task name: each must be
+    declared in ``info.tasks``, which maps their string form to classes (e.g. ``tasks={"location": rooms}`` with
+    ``info.tasks={"location": {"1": "kitchen", ...}}``). A session without a declared task is unlabelled for it.
     """
 
     subject: str | int
     data: np.ndarray | pd.DataFrame
     labels: Sequence[Hashable] | np.ndarray
     meta: dict[str, str] = field(default_factory=dict)
+    tasks: dict[str, Sequence[Hashable] | np.ndarray] = field(default_factory=dict)
+
+
+def _coding(mapping: dict[str, str | None]) -> tuple[tuple[str, ...], dict[str, int]]:
+    """The classes of a native label -> class mapping (sorted) and every native label's code (-1: unlabelled)."""
+    classes = tuple(sorted({c for c in mapping.values() if c is not None}))
+    return classes, {k: (UNLABELLED if v is None else classes.index(v)) for k, v in mapping.items()}
 
 
 class DatasetBuilder(abc.ABC):
@@ -126,15 +137,15 @@ class DatasetBuilder(abc.ABC):
 
         Raises:
             ValueError: If a session has the wrong shape or non-finite values.
-            KeyError: If a native label is missing from ``info.labels``.
+            KeyError: If a native label is missing from ``info.labels`` (or ``info.tasks``), or a session has
+                labels of a task ``info.tasks`` does not declare.
         """
         root = root if root is not None else self.download()
         info = self.info
         logger.info("{}: converting raw data (builder v{})", self.name, self.version)
         start = time.perf_counter()
-        canonical = info.labels
-        classes = tuple(sorted({a for a in canonical.values() if a is not None}))
-        code_of = {k: (UNLABELLED if v is None else classes.index(v)) for k, v in canonical.items()}
+        classes, code_of = _coding(info.labels)
+        task_coding = {name: _coding(mapping) for name, mapping in info.tasks.items()}
         n_ch = len(info.channels)
 
         sessions = []
@@ -147,17 +158,19 @@ class DatasetBuilder(abc.ABC):
                 raise ValueError(f"{self.name}: session data has shape {data.shape}, expected (n, {n_ch})")
             if not np.isfinite(data).all():
                 raise ValueError(f"{self.name}: subject {raw.subject} has non-finite values")
-            native = np.asarray(raw.labels).astype(str)
-            if native.shape != (data.shape[0],):
-                raise ValueError(f"{self.name}: labels {native.shape} do not match data {data.shape}")
-            uniq, inv = np.unique(native, return_inverse=True)
-            unknown = [u for u in uniq if u not in code_of]
-            if unknown:
-                raise KeyError(f"{self.name}: native labels {unknown} missing from info.labels")
-            codes = np.array([code_of[u] for u in uniq], dtype=np.int16)[inv]
+            codes = self._encode(raw.labels, code_of, len(data), "labels", "info.labels")
+            undeclared = sorted(set(raw.tasks) - set(task_coding))
+            if undeclared:
+                raise KeyError(f"{self.name}: tasks {undeclared} are not declared in info.tasks")
+            tasks = {
+                name: self._encode(raw.tasks[name], coding[1], len(data), f"{name} labels", f"info.tasks[{name!r}]")
+                if name in raw.tasks
+                else np.full(len(data), UNLABELLED, dtype=np.int16)
+                for name, coding in task_coding.items()
+            }
             if len(data):
                 meta = {str(k): str(v) for k, v in raw.meta.items()}
-                sessions.append(Session(subject=str(raw.subject), data=data, labels=codes, meta=meta))
+                sessions.append(Session(subject=str(raw.subject), data=data, labels=codes, meta=meta, tasks=tasks))
 
         if not sessions:
             raise RuntimeError(f"{self.name}: no sessions were generated")
@@ -169,12 +182,31 @@ class DatasetBuilder(abc.ABC):
             sessions=tuple(sessions),
             splits=info.splits,
             info=info,
+            tasks={name: coding[0] for name, coding in task_coding.items()},
         )
         n_subj = len(ds.subjects)
         if n_subj != info.n_subjects:
             logger.warning("{}: info says {} subjects, data has {}", self.name, info.n_subjects, n_subj)
         logger.info("{}: built {} in {:.1f}s", self.name, ds, time.perf_counter() - start)
         return ds
+
+    def _encode(
+        self, labels: Sequence[Hashable] | np.ndarray, code_of: dict[str, int], n: int, what: str, where: str
+    ) -> np.ndarray:
+        """Native labels (one per sample) as int16 class codes.
+
+        Raises:
+            ValueError: If there are not ``n`` labels.
+            KeyError: If a native label has no class in ``where``.
+        """
+        native = np.asarray(labels).astype(str)
+        if native.shape != (n,):
+            raise ValueError(f"{self.name}: {what} {native.shape} do not match data with {n} samples")
+        uniq, inv = np.unique(native, return_inverse=True)
+        unknown = [u for u in uniq if u not in code_of]
+        if unknown:
+            raise KeyError(f"{self.name}: native {what} {unknown} missing from {where}")
+        return np.array([code_of[u] for u in uniq], dtype=np.int16)[inv.reshape(-1)]
 
     @property
     def fingerprint(self) -> str:

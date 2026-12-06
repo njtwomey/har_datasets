@@ -11,6 +11,7 @@ from scipy.signal import butter, sosfiltfilt
 from scipy.signal import detrend as scipy_detrend
 
 from har_datasets.core.dataset import HARDataset
+from har_datasets.core.info import ChannelSpec
 from har_datasets.transforms._select import map_channels
 
 
@@ -28,7 +29,7 @@ def filter_signal(
         cutoff: Cutoff in Hz, or ``(low, high)`` for band filters.
         btype: Filter type.
         order: Butterworth order.
-        modalities: Only filter these modalities (all channels if None).
+        modalities: Only filter these modalities (all but binary channels if None).
 
     Returns:
         The filtered dataset. Sessions too short to filter are left unchanged.
@@ -51,7 +52,7 @@ def median_filter(ds: HARDataset, kernel: float = 0.1, modalities: Iterable[str]
     Args:
         ds: Input dataset.
         kernel: Kernel length in seconds (rounded to an odd number of samples, at least 3).
-        modalities: Only filter these modalities (all channels if None).
+        modalities: Only filter these modalities (all but binary channels if None).
     """
     size = max(3, round(kernel * ds.fs) // 2 * 2 + 1)
 
@@ -74,10 +75,22 @@ def detrend(
     return map_channels(ds, modalities, fn)
 
 
-def separate_gravity(ds: HARDataset, cutoff: float = 0.3, order: int = 3) -> HARDataset:
-    """Split each accelerometer into ``acc_body`` (high-pass) and ``acc_grav`` (low-pass) channels.
+def separate_gravity(
+    ds: HARDataset, cutoff: float = 0.3, order: int = 3, *, body: str = "acc_body", gravity: str = "acc_grav"
+) -> HARDataset:
+    """Split each accelerometer into body (high-pass) and gravity (low-pass) channels.
 
     Follows the approach used for UCI-HAR (Anguita et al., 2013). Other channels are untouched.
+
+    Args:
+        ds: Input dataset.
+        cutoff: Low-pass cutoff (Hz) that estimates gravity.
+        order: Butterworth order.
+        body: Modality of the body channels: ``wrist.acc.x`` -> ``wrist.<body>.x``.
+        gravity: Modality of the gravity channels.
+
+    Returns:
+        The dataset with every ``acc`` channel replaced by its body and gravity parts.
     """
     sos = butter(order, cutoff, btype="low", fs=ds.fs, output="sos")
     padlen = 3 * (2 * len(sos) + 1)
@@ -85,12 +98,17 @@ def separate_gravity(ds: HARDataset, cutoff: float = 0.3, order: int = 3) -> HAR
     if not acc:
         raise ValueError("No accelerometer channels to separate")
     other = [i for i in range(len(ds.channels)) if i not in acc]
-    body = [ds.channels[i].model_copy(update={"modality": "acc_body"}) for i in acc]
-    grav = [ds.channels[i].model_copy(update={"modality": "acc_grav"}) for i in acc]
+
+    def renamed(i: int, modality: str) -> ChannelSpec:
+        c = ds.channels[i]
+        return ChannelSpec(placement=c.placement, modality=modality, axis=c.axis, unit=c.unit)
+
+    body_channels = [renamed(i, body) for i in acc]
+    grav_channels = [renamed(i, gravity) for i in acc]
 
     def fn(data: np.ndarray) -> np.ndarray:
         a = data[:, acc].astype(np.float64)
         g = sosfiltfilt(sos, a, axis=0) if a.shape[0] > padlen else np.repeat(a.mean(0, keepdims=True), len(a), 0)
         return np.concatenate([data[:, other], a - g, g], axis=1)
 
-    return ds.map_sessions(fn, channels=(*[ds.channels[i] for i in other], *body, *grav))
+    return ds.map_sessions(fn, channels=(*[ds.channels[i] for i in other], *body_channels, *grav_channels))
