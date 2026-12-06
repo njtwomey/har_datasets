@@ -3,7 +3,7 @@
 UV ?= uv
 SRC := src tests scripts
 
-.PHONY: help install format lint typecheck test test-fast test-network docs docs-check check prepare bench-smoke bench report notebooks clean
+.PHONY: help install format lint typecheck test test-fast test-network test-notebooks docs docs-check check prepare bench-smoke bench report notebooks clean
 
 help: ## Show this help
 	@awk 'BEGIN {FS = ":.*##"} /^[a-zA-Z_-]+:.*##/ {printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -30,6 +30,10 @@ test-fast: ## Tests without the slow deep-learning ones
 
 test-network: ## Also download and build every real dataset (slow, large)
 	HAR_TEST_NETWORK=1 $(UV) run pytest -m network
+
+test-notebooks: ## Run every notebook without saving it (~40 min warm; NB=<pattern> picks some)
+	HAR_TEST_NOTEBOOKS=1 $(UV) run --group notebooks pytest tests/test_notebooks.py -m notebooks -rP \
+		-p no:cacheprovider $(if $(NB),-k "$(NB)")
 
 docs: ## Regenerate docs/ and the README dataset table
 	$(UV) run scripts/build_docs.py

@@ -616,6 +616,15 @@ make help         # everything else
 Tests mirror the source tree (`tests/har_datasets/features/test_wavelets.py` tests
 `src/har_datasets/features/wavelets.py`). Tests that download real data are opt-in: `make test-network`.
 
+Before merging into `master` or releasing, also run `make test-notebooks`. It runs every notebook in
+`notebooks/` and fails on any error, on a notebook that runs past its time budget, or on output that shows a local
+path. The notebooks are run in memory and never saved, so their committed outputs don't change. They do use your
+data home: missing datasets are downloaded, and flows, features, models and results are cached there. With the
+datasets prepared and the caches warm, the whole set takes about 40 minutes. Budgets are in
+`tests/test_notebooks.py`; `HAR_NOTEBOOK_BUDGET_SCALE=3` allows three times as long, e.g. for a cold cache.
+`make test-notebooks NB=alignment` runs only the notebooks whose names match. `make notebooks` re-runs them and
+saves the new outputs.
+
 ## License
 
 MIT (code). Each dataset has its own license. See its entry in [docs/datasets.md](docs/datasets.md).
