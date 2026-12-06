@@ -20,7 +20,10 @@ def _runs(mask: np.ndarray) -> list[tuple[int, int]]:
 
 
 def _keep(session: Session, mask: np.ndarray, min_samples: int = 1) -> list[Session]:
-    """Split a session into the contiguous runs where ``mask`` is True; pieces get a ``part`` meta suffix."""
+    """Split a session into the contiguous runs where ``mask`` is True; pieces get a ``part`` meta suffix.
+
+    Every task's labels are cut with the data (see :meth:`~har_datasets.core.dataset.Session.take`).
+    """
     runs = [(a, b) for a, b in _runs(mask) if b - a >= min_samples]
     if len(runs) == 1 and runs[0] == (0, len(session)):
         return [session]
@@ -28,9 +31,7 @@ def _keep(session: Session, mask: np.ndarray, min_samples: int = 1) -> list[Sess
     out = []
     for i, (a, b) in enumerate(runs):
         part = f"{base}.{i}" if base else str(i)
-        out.append(
-            replace(session, data=session.data[a:b], labels=session.labels[a:b], meta={**session.meta, "part": part})
-        )
+        out.append(replace(session.take(slice(a, b)), meta={**session.meta, "part": part}))
     return out
 
 
@@ -84,16 +85,16 @@ def clip(
 def trim(ds: HARDataset, start: float = 0.0, end: float = 0.0) -> HARDataset:
     """Drop ``start`` seconds from the beginning and ``end`` seconds from the end of every session."""
     a, b = round(start * ds.fs), round(end * ds.fs)
-    sessions = tuple(
-        replace(s, data=s.data[a : len(s) - b], labels=s.labels[a : len(s) - b]) for s in ds.sessions if len(s) > a + b
-    )
+    sessions = tuple(s.take(slice(a, len(s) - b)) for s in ds.sessions if len(s) > a + b)
     return replace(ds, sessions=sessions)
 
 
 def drop_unlabelled(ds: HARDataset, max_gap: float = 0.0) -> HARDataset:
     """Remove unlabelled stretches longer than ``max_gap`` seconds, splitting sessions around them.
 
-    Shorter unlabelled stretches are kept (windowing can still exclude them via purity).
+    Shorter unlabelled stretches are kept (windowing can still exclude them via purity). Only the target task's labels
+    count (the activity, unless :meth:`~har_datasets.core.dataset.HARDataset.task` chose another); every task's
+    labels are cut alike.
     """
     limit = round(max_gap * ds.fs)
     masks = []

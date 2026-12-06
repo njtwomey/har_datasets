@@ -17,8 +17,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from scipy.signal import resample_poly
 
 from har_datasets.core.dataset import UNLABELLED, HARDataset
-from har_datasets.core.types import IntArray
-from har_datasets.core.windows import View, Windows
+from har_datasets.core.types import FloatArray, IntArray, StrArray
+from har_datasets.core.windows import Track, View, Windows
 from har_datasets.logging import logger
 
 type Align = Literal["end", "center", "start"]
@@ -39,6 +39,12 @@ def make_windows(
     frequent sample label, including "unlabelled") or ``label="center"``. Windows whose dominant label
     covers less than ``min_purity`` of the window are dropped, as are unlabelled windows unless
     ``keep_unlabelled`` (their label is then ``""``).
+
+    Every other task of the dataset (such as the room, see :attr:`~har_datasets.core.dataset.HARDataset.tasks`) is
+    labelled by the same rule, into ``Windows.tasks``. The target task (the activity, unless
+    :meth:`~har_datasets.core.dataset.HARDataset.task` chose another) alone decides which windows are kept: to keep
+    those labelled for another task, window ``dataset.task(name)`` (in a flow: the ``Task`` step), or keep
+    unlabelled windows and pick the task with :meth:`Windows.task <har_datasets.core.windows.Windows.task>`.
     """
     if label not in {"mode", "center"}:
         raise ValueError("label must be 'mode' or 'center'")
@@ -47,20 +53,22 @@ def make_windows(
     if T < 1 or S < 1:
         raise ValueError(f"Window ({size}s) / step ({step}s) shorter than one sample at {dataset.fs}Hz")
 
-    K = len(dataset.classes)
     Xs, codes, subj, sess, start, purity = [], [], [], [], [], []
+    task_codes: dict[str, list[np.ndarray]] = {name: [] for name in dataset.tasks}
+    task_purity: dict[str, list[FloatArray]] = {name: [] for name in dataset.tasks}
     for i, s in enumerate(dataset.sessions):
         n = (len(s) - T) // S + 1
         if n <= 0:
             continue
         # (n, C, T) view without copying the session
         Xs.append(sliding_window_view(s.data, T, axis=0)[::S][:n])
-        lab = sliding_window_view(s.labels, T)[::S][:n].astype(np.int16) + 1  # 0 == unlabelled
-        counts = np.stack([(lab == k).sum(axis=1) for k in range(K + 1)], axis=1)
-        mode = counts.argmax(axis=1)
-        win_codes = mode if label == "mode" else lab[:, T // 2]
-        codes.append(win_codes - 1)
-        purity.append(counts[np.arange(n), win_codes] / T)
+        win_codes, win_purity = _label_windows(s.labels, T, S, n, len(dataset.classes), label)
+        codes.append(win_codes)
+        purity.append(win_purity)
+        for name, classes in dataset.tasks.items():
+            win_codes, win_purity = _label_windows(s.tasks[name], T, S, n, len(classes), label)
+            task_codes[name].append(win_codes)
+            task_purity[name].append(win_purity)
         subj.append(np.full(n, s.subject, dtype=object))
         sess.append(np.full(n, i, dtype=np.int32))
         start.append(np.arange(n) * S / dataset.fs)
@@ -87,10 +95,17 @@ def make_windows(
         "{}: {} candidate windows of {} samples, kept {} (min_purity={}, keep_unlabelled={})",
         dataset.name, len(codes_a), T, int(keep.sum()), min_purity, keep_unlabelled,
     )  # fmt: skip
-    names = np.array(["", *dataset.classes], dtype=object)
+    tasks = {
+        name: Track(
+            y=_names(classes, np.concatenate(task_codes[name])[keep]),
+            purity=np.concatenate(task_purity[name])[keep],
+            classes=classes,
+        )
+        for name, classes in dataset.tasks.items()
+    }
     return Windows(
         X=X,
-        y=names[codes_a[keep] + 1].astype(str),
+        y=_names(dataset.classes, codes_a[keep]),
         subjects=np.concatenate(subj)[keep].astype(str),
         sessions=np.concatenate(sess)[keep],
         start=np.concatenate(start)[keep],
@@ -100,7 +115,25 @@ def make_windows(
         classes=dataset.classes,
         dataset=dataset.name,
         splits=dataset.splits,
+        target=dataset.target,
+        tasks=tasks,
     )
+
+
+def _label_windows(
+    labels: np.ndarray, T: int, S: int, n: int, n_classes: int, label: str
+) -> tuple[np.ndarray, FloatArray]:
+    """Label code (-1: unlabelled) and purity of the first ``n`` windows of ``T`` samples, one every ``S``."""
+    lab = sliding_window_view(labels, T)[::S][:n].astype(np.int16) + 1  # 0 == unlabelled
+    counts = np.stack([(lab == k).sum(axis=1) for k in range(n_classes + 1)], axis=1)
+    codes = counts.argmax(axis=1) if label == "mode" else lab[:, T // 2]
+    return codes - 1, counts[np.arange(n), codes] / T
+
+
+def _names(classes: Sequence[str], codes: np.ndarray) -> StrArray:
+    """Class names of label codes (``""`` for -1, unlabelled)."""
+    names: StrArray = np.array(["", *classes], dtype=object)[codes + 1].astype(str)
+    return names
 
 
 class Scale(BaseModel):
@@ -210,7 +243,9 @@ def make_multiscale_windows(
 
     The label of a tick comes from the window of ``label_scale`` (default: the shortest scale): its most frequent
     sample label (``label="mode"``) or the label at the tick itself (``"anchor"``). That scale becomes ``X`` of
-    the result; the others are its ``views`` (see :class:`~har_datasets.core.windows.Windows`).
+    the result; the others are its ``views`` (see :class:`~har_datasets.core.windows.Windows`). Every other task of
+    the dataset is labelled the same way, into ``Windows.tasks``; the target task alone decides which ticks are kept
+    (as in :func:`make_windows`).
 
     Args:
         dataset: Input sessions.
@@ -236,6 +271,8 @@ def make_multiscale_windows(
     p = plan.primary
     Xs: list[list[np.ndarray]] = [[] for _ in plan.names]
     codes, purity, subj, sess, start = [], [], [], [], []
+    task_codes: dict[str, list[np.ndarray]] = {name: [] for name in dataset.tasks}
+    task_purity: dict[str, list[np.ndarray]] = {name: [] for name in dataset.tasks}
     offsets = np.zeros(len(plan.names))
     for i, s in enumerate(dataset.sessions):
         ticks = np.arange(int(np.floor((len(s) - 1) / dataset.fs / every + 1e-9)) + 1) * every
@@ -264,6 +301,12 @@ def make_multiscale_windows(
             offsets[j] += (firsts[j + 1][kept] / f - t0).sum()
         codes.append(tick_codes[keep] - 1)
         purity.append(tick_purity[keep])
+        for name, classes in dataset.tasks.items():
+            task_tick_codes, task_tick_purity = _label_ticks(
+                s.tasks[name], anchor[kept], firsts[0][kept], plan.label_len, len(classes), label, pad
+            )
+            task_codes[name].append(task_tick_codes - 1)
+            task_purity[name].append(task_tick_purity)
         subj.append(np.full(len(kept), s.subject, dtype=object))
         sess.append(np.full(len(kept), i, dtype=np.int32))
         start.append(t0)
@@ -273,10 +316,14 @@ def make_multiscale_windows(
         raise ValueError(f"No tick of {dataset.name} has complete, labelled windows at scales {plan.names}")
     logger.debug("{}: {} ticks every {}s, windows {} ({}-aligned)", dataset.name, n, every, plan.names, align)
     stacked = [np.ascontiguousarray(np.concatenate(x, axis=0), dtype=np.float32) for x in Xs]
-    class_names = np.array(["", *dataset.classes], dtype=object)
+    tasks = {
+        name: Track(y=_names(classes, np.concatenate(task_codes[name])), purity=np.concatenate(task_purity[name]),
+                    classes=classes)
+        for name, classes in dataset.tasks.items()
+    }  # fmt: skip
     return Windows(
         X=stacked[p],
-        y=class_names[np.concatenate(codes) + 1].astype(str),
+        y=_names(dataset.classes, np.concatenate(codes)),
         subjects=np.concatenate(subj).astype(str),
         sessions=np.concatenate(sess),
         start=np.concatenate(start),
@@ -292,4 +339,6 @@ def make_multiscale_windows(
             for j, name in enumerate(plan.names)
             if j != p
         },
+        target=dataset.target,
+        tasks=tasks,
     )

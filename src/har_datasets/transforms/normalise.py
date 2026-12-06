@@ -40,7 +40,7 @@ def normalise(
         ds: Input dataset.
         method: ``zscore`` (mean/std), ``robust`` (median/IQR) or ``minmax`` (to [0, 1]).
         scope: Compute statistics per ``session`` or pooled per ``subject``.
-        modalities: Only normalise these modalities (all channels if None).
+        modalities: Only normalise these modalities (all but binary channels if None).
 
     Returns:
         The normalised dataset (units become dimensionless; channel units are left as metadata of origin).

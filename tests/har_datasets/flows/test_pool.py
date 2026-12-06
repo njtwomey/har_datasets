@@ -71,3 +71,17 @@ def test_pretraining_leaves_out_test_subjects(pool, dataset):
     assert learned.matrix(0, target).shape == (len(target), 8)
     with pytest.raises(ValueError, match="layout"):
         hd.fit_features(dataset.window(2.0, 1.0), ext, "kfold-2", pretrain=P)
+
+
+def test_pool_carries_the_tasks_of_its_members(home, monkeypatch):
+    from tests.conftest import MultiTaskBuilder
+
+    monkeypatch.setitem(_REGISTRY, "synthetic_tasks", MultiTaskBuilder)
+    pool = Pool(datasets=["synthetic", "synthetic_tasks"], sites=["wrist"], modalities=["acc"], fs=25,
+                window=Window(size=2.0, step=1.0), max_hours=0.05)  # fmt: skip
+    P = pool()
+    assert set(P.tasks) == {"location"} and P.tasks["location"].classes == ("hall", "kitchen", "lounge")
+    rooms = P.task("location")
+    assert {s.split(":")[0] for s in rooms.subjects} == {"synthetic_tasks"}
+    member = pool.member("synthetic_tasks")
+    assert len(member.tasks["location"].y) == len(member) and member.n_timesteps == 50

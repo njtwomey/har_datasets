@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 from numpy.typing import NDArray
 
+from har_datasets.core.dataset import ACTIVITY
 from har_datasets.core.info import ChannelSpec
 from har_datasets.core.types import Float32Array, FloatArray, IntArray, StrArray
 
@@ -33,6 +34,25 @@ class View:
 
 
 @dataclass(frozen=True, eq=False)
+class Track:
+    """The labels of one more task (see :attr:`Windows.tasks`), row-aligned with ``Windows.X``.
+
+    Attributes:
+        y: Label of every window (``""`` where the task has none), by the same rule as ``Windows.y``.
+        purity: Fraction of each window covered by its label.
+        classes: The task's classes.
+    """
+
+    y: StrArray
+    purity: FloatArray
+    classes: tuple[str, ...]
+
+    def __getitem__(self, idx: IntArray | NDArray[np.bool_] | slice) -> Track:
+        """The labels of a subset of windows."""
+        return Track(y=self.y[idx], purity=self.purity[idx], classes=self.classes)
+
+
+@dataclass(frozen=True, eq=False)
 class Windows:
     """Windowed data.
 
@@ -45,6 +65,10 @@ class Windows:
     ticks: ``X`` is the scale named ``scale`` (the one labels are computed on) and ``views`` holds the
     others, row-aligned with ``X``. :meth:`view` turns any scale into plain windows, so everything that
     accepts windows accepts each scale.
+
+    Windows of a dataset with several tasks (say the activity and the room) carry every task's labels: ``y`` is
+    those of the ``target`` task and ``tasks`` holds the others. :meth:`task` makes another task the target, so
+    everything that accepts windows learns and evaluates each task: ``hd.fit_evaluate(w.task("location"), model)``.
     """
 
     X: Float32Array
@@ -62,6 +86,10 @@ class Windows:
     scale: str = ""
     #: the other time scales of the same rows, by name (empty for plain windows)
     views: Mapping[str, View] = field(default_factory=dict)
+    #: the task ``y``, ``purity`` and ``classes`` belong to
+    target: str = ACTIVITY
+    #: the labels of every other task, by name (empty for datasets with only the activity)
+    tasks: Mapping[str, Track] = field(default_factory=dict)
     #: provenance hash (see :mod:`har_datasets.core.cache`); subsets and copies do not inherit it
     fingerprint: str | None = field(default=None, init=False, compare=False, repr=False)
     #: how the windows were made, as JSON (the flow or pool and its source); recorded in evaluation reports
@@ -99,6 +127,11 @@ class Windows:
             view_fs=np.array([v.fs for v in self.views.values()], dtype=np.float64),
             view_offsets=np.array([v.offset for v in self.views.values()], dtype=np.float64),
             **{f"view_{i}": v.X for i, v in enumerate(self.views.values())},
+            target=np.array(self.target),
+            task_names=np.array(list(self.tasks), dtype=str),
+            **{f"task_{i}_y": t.y for i, t in enumerate(self.tasks.values())},
+            **{f"task_{i}_purity": t.purity for i, t in enumerate(self.tasks.values())},
+            **{f"task_{i}_classes": np.array(t.classes, dtype=str) for i, t in enumerate(self.tasks.values())},
         )
         np.savez(tmp, **arrays)
         tmp.replace(path)
@@ -130,6 +163,17 @@ class Windows:
                     )
                 }
                 if "view_names" in z
+                else {},
+                target=str(z["target"]) if "target" in z else ACTIVITY,
+                tasks={
+                    str(name): Track(
+                        y=z[f"task_{i}_y"],
+                        purity=z[f"task_{i}_purity"],
+                        classes=tuple(str(c) for c in z[f"task_{i}_classes"]),
+                    )
+                    for i, name in enumerate(z["task_names"])
+                }
+                if "task_names" in z
                 else {},
             )
             fingerprint = str(z["fingerprint"]) if "fingerprint" in z else ""
@@ -179,6 +223,44 @@ class Windows:
         from har_datasets.core.cache import derive
 
         return out.with_fingerprint(derive(self.fingerprint, "labelled"), self.recipe)
+
+    @property
+    def task_names(self) -> tuple[str, ...]:
+        """Every task with labels: the :attr:`target` first, then the others (``("activity",)`` for most windows)."""
+        return (self.target, *self.tasks)
+
+    def task(self, name: str, *, labelled: bool = True) -> Windows:
+        """The windows with task ``name``'s labels as ``y`` (and its ``purity`` and ``classes``): what to learn.
+
+        The previous target joins :attr:`tasks`, so ``w.task("location").task("activity")`` has the activity labels
+        again. Pass the result to anything that takes windows: ``fit_evaluate``, ``fit``, ``fit_features``, plots.
+
+        Args:
+            name: One of :attr:`task_names`.
+            labelled: Keep only the windows labelled for this task (as :meth:`labelled` does); False keeps every
+                row, with label ``""`` where the task has none.
+
+        Returns:
+            The windows. A fingerprinted input gives a fingerprinted output, so features and models of every task are
+            cached apart.
+
+        Raises:
+            KeyError: If there is no such task.
+        """
+        if name == self.target:
+            out = self
+        elif name in self.tasks:
+            new = self.tasks[name]
+            old = Track(y=self.y, purity=self.purity, classes=self.classes)
+            tasks = {(self.target if k == name else k): (old if k == name else v) for k, v in self.tasks.items()}
+            out = replace(self, y=new.y, purity=new.purity, classes=new.classes, target=name, tasks=tasks)
+            if self.fingerprint is not None:
+                from har_datasets.core.cache import derive
+
+                out = out.with_fingerprint(derive(self.fingerprint, f"task:{name}"), self.recipe)
+        else:
+            raise KeyError(f"No task {name!r}; available: {list(self.task_names)}")
+        return out.labelled() if labelled else out
 
     @property
     def scales(self) -> tuple[str, ...]:
@@ -231,6 +313,8 @@ class Windows:
             splits=self.splits,
             scale=self.scale,
             views={k: View(X=v.X[idx], fs=v.fs, offset=v.offset) for k, v in self.views.items()},
+            target=self.target,
+            tasks={k: t[idx] for k, t in self.tasks.items()},
         )
 
     def __repr__(self) -> str:
@@ -240,8 +324,13 @@ class Windows:
             scales = ", scales={" + ", ".join(f"{k!r}: {s}" for k, s in shapes.items()) + "}"
         return (
             f"Windows({self.dataset!r}, X={self.X.shape}, classes={len(np.unique(self.y))}, "
-            f"subjects={len(np.unique(self.subjects))}, fs={self.fs:g}Hz{scales})"
+            f"subjects={len(np.unique(self.subjects))}, fs={self.fs:g}Hz{scales}{self._tasks_repr()})"
         )
+
+    def _tasks_repr(self) -> str:
+        if not self.tasks and self.target == ACTIVITY:
+            return ""
+        return f", target={self.target!r}, tasks={list(self.tasks)}"
 
     def class_counts(self) -> pd.Series:
         """Number of windows per class."""
@@ -251,11 +340,12 @@ class Windows:
 def concat_windows(parts: list[Windows], dataset: str) -> Windows:
     """Stack windows with the same channels, sampling rate and time scales (e.g. of several datasets).
 
-    Sessions are renumbered so that every (subject, session) pair stays distinct; classes are unioned. The result
-    has no fingerprint (set one with :meth:`Windows.with_fingerprint` if it is reproducible).
+    Sessions are renumbered so that every (subject, session) pair stays distinct; classes are unioned. Every task of
+    any part is kept, with label ``""`` for the windows of parts without it. The result has no fingerprint (set one
+    with :meth:`Windows.with_fingerprint` if it is reproducible).
 
     Raises:
-        ValueError: If the parts differ in channels, sampling rate, window length or scales.
+        ValueError: If the parts differ in channels, sampling rate, window length, scales or target task.
     """
     if not parts:
         raise ValueError("Nothing to concatenate")
@@ -265,6 +355,8 @@ def concat_windows(parts: list[Windows], dataset: str) -> Windows:
             raise ValueError(f"Cannot stack {w!r} with {first!r}: channels, sampling rate or length differ")
         if w.scale != first.scale or list(w.views) != list(first.views):
             raise ValueError("Cannot stack windows with different time scales")
+        if w.target != first.target:
+            raise ValueError(f"Cannot stack windows of tasks {first.target!r} and {w.target!r}; pick one with .task()")
     offsets = np.cumsum([0, *[int(w.sessions.max()) + 1 if len(w) else 0 for w in parts[:-1]]])
     views = {
         name: View(
@@ -287,4 +379,15 @@ def concat_windows(parts: list[Windows], dataset: str) -> Windows:
         dataset=dataset,
         scale=first.scale,
         views=views,
+        target=first.target,
+        tasks={name: _stack_task(parts, name) for name in dict.fromkeys(k for w in parts for k in w.tasks)},
+    )
+
+
+def _stack_task(parts: list[Windows], name: str) -> Track:
+    """Task ``name``'s labels over all ``parts`` (unlabelled, purity 0, in parts without it)."""
+    return Track(
+        y=np.concatenate([w.tasks[name].y if name in w.tasks else np.full(len(w), "") for w in parts]).astype(str),
+        purity=np.concatenate([w.tasks[name].purity if name in w.tasks else np.zeros(len(w)) for w in parts]),
+        classes=tuple(sorted({c for w in parts if name in w.tasks for c in w.tasks[name].classes})),
     )

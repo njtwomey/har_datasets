@@ -48,3 +48,21 @@ def test_drop_unlabelled_splits_sessions(dataset):
     assert len(out.sessions) == len(baseline.sessions) + 1
     assert all((s.labels != UNLABELLED).any() for s in out.sessions)
     assert sum(len(s) for s in out.sessions) == sum(len(s) for s in baseline.sessions) - 200
+
+
+def test_cleaning_cuts_every_task_alike(multitask):
+    n = 20 * 50  # samples per segment: walking, sitting, unlabelled (in the lounge), running (no room), sitting
+    s = multitask.sessions[0]
+    trimmed = trim(multitask, 1.0, 2.0).sessions[0]
+    np.testing.assert_array_equal(trimmed.tasks["location"], s.tasks["location"][50:-100])
+    pieces = drop_unlabelled(multitask)  # cuts where the activity is unlabelled
+    assert len(pieces.sessions) == 2 * len(multitask.sessions)
+    np.testing.assert_array_equal(pieces.sessions[1].tasks["location"], s.tasks["location"][3 * n :])
+    by_room = drop_unlabelled(multitask.task("location"))  # cuts where the room is unlabelled instead
+    np.testing.assert_array_equal(by_room.sessions[1].tasks["activity"], s.labels[4 * n :])
+    data = s.data.copy()
+    data[300 : 300 + int(3 * multitask.fs), 1] = np.inf  # a long gap: the session is split
+    split = interpolate_missing(_with(multitask, 0, data=data), max_gap=1.0)
+    first, second = split.sessions[0], split.sessions[1]
+    np.testing.assert_array_equal(first.tasks["location"], s.tasks["location"][:300])
+    np.testing.assert_array_equal(second.tasks["location"], s.tasks["location"][450:])

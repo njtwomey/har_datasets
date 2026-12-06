@@ -1,7 +1,7 @@
-"""Orientation-robust accelerometer signals derived from a gravity estimate.
+"""Accelerometer signals that do not depend on how the device is worn, from a gravity estimate.
 
-Devices are worn in different orientations across datasets (and slip during recordings). Projecting acceleration
-onto the estimated gravity direction gives components that do not depend on how the device is rotated about it.
+Projecting acceleration onto the estimated gravity direction gives components that do not depend on how the device
+is rotated about it (:func:`vertical_horizontal`); :func:`add_tilt` gives the device's pitch and roll.
 """
 
 from __future__ import annotations

@@ -82,3 +82,36 @@ def test_fixed_folds_and_cached_models(dataset, tmp_path):
     F, _ = hd.features.compute_features(windows, "statistical")
     idx = first.predictions.loc[test, "index"].to_numpy()
     assert reloaded.predict(F[idx]).tolist() == first.predictions.loc[test, "y_pred"].tolist()
+
+
+def test_fit_predicts_and_evaluates_new_windows(windows, dataset):
+    import pytest
+
+    fitted = hd.fit(windows, RandomForestClassifier(n_estimators=5, random_state=0), features="statistical")
+    assert fitted.classes == tuple(sorted(set(windows.y.tolist()))) and fitted.n_train == len(windows)
+    frame = fitted.predict(windows)
+    assert len(frame) == len(windows)
+    assert {"subject", "session", "start", "y_true", "y_pred"} <= set(frame.columns)
+    proba = frame[[f"proba__{c}" for c in fitted.classes]].to_numpy()
+    assert np.allclose(proba.sum(axis=1), 1)
+    ev = fitted.evaluate(windows)
+    assert ev.report.strategy == "transfer" and ev.report.folds[0].n_train == len(windows)
+    assert (ev.predictions["y_pred"].to_numpy() == frame["y_pred"].to_numpy()).all()
+    with pytest.raises(ValueError, match="Incompatible windows"):
+        fitted.predict(dataset.select(sites=["chest"]).window(2.0, 1.0))
+
+
+def test_fitted_models_remember_their_task(multitask):
+    w = multitask.window(2.0, 1.0, keep_unlabelled=True)
+    rooms = w.task("location")
+    fitted = hd.fit(rooms, RandomForestClassifier(n_estimators=5, random_state=0), features="statistical")
+    assert fitted.task == "location" and fitted.classes == ("hall", "kitchen", "lounge")
+    assert "task='location'" in repr(fitted)
+    ev = fitted.evaluate(w)  # scored on the room, although the windows' target is the activity
+    assert ev.report.classes == ["hall", "kitchen", "lounge"] and ev.report.provenance.task == "location"
+    assert ev.report.folds[0].n_test == len(rooms)
+    pred = fitted.predict(w)  # every window; y_true is the room ("" where there is none)
+    assert len(pred) == len(w)
+    np.testing.assert_array_equal(pred["y_true"], w.tasks["location"].y)
+    plain = hd.fit_evaluate(w.labelled(), LinearSVC(), features="statistical", strategy="kfold-2")
+    assert plain.report.provenance.task == "activity"

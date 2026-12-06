@@ -61,7 +61,7 @@ def _cap(ds: HARDataset, hours: float) -> HARDataset:
             break
         s = ds.sessions[i]
         take = min(len(s), budget - total)
-        kept.append(s if take == len(s) else replace(s, data=s.data[:take], labels=s.labels[:take]))
+        kept.append(s if take == len(s) else s.take(slice(0, take)))
         total += take
     return replace(ds, sessions=tuple(kept))
 

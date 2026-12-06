@@ -290,6 +290,8 @@ class Provenance(_Model):
     windows: str | None = None
     #: the flow or pool that made the windows, with its source
     recipe: JsonValue = None
+    #: the task evaluated (the windows' ``target``, see :meth:`Windows.task <har_datasets.core.windows.Windows.task>`)
+    task: str = "activity"
     features: JsonValue = None
     model: JsonValue = None
     #: cache key of what the model was fitted on (windows or features), the parent of every fold's model key

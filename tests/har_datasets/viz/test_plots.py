@@ -23,11 +23,38 @@ def _close():
 
 def test_dataset_plots(dataset):
     fig = viz.plot_session(dataset, 0, duration=60)
-    assert len(fig.axes) == 2
+    assert len(fig.axes) == 4  # every channel: three sensors, then the activity timeline
     ax = viz.plot_class_durations(dataset)
     assert len(ax.patches) == len(dataset.classes) + 1  # + unlabelled
     with pytest.raises(KeyError):
         viz.plot_signals(dataset, channels=["nope"])
+
+
+def _titles(fig):
+    return [ax.get_title(loc="left") for ax in fig.axes[:-1]]
+
+
+def test_session_subplots(dataset):
+    by_sensor = viz.plot_session(dataset, 0, duration=60)
+    assert _titles(by_sensor) == ["wrist_right.acc", "wrist_right.gyro", "chest.acc"]
+    assert {ax.lines[0].get_label() for ax in by_sensor.axes[:-1]} == {"x"}
+    assert len({ax.lines[0].get_color() for ax in by_sensor.axes[:-1]}) == 1  # x: one colour in every subplot
+
+    by_modality = viz.plot_session(dataset, 0, subplots="modality", duration=60)
+    assert _titles(by_modality) == ["acc", "gyro"]
+    acc = by_modality.axes[0].lines
+    assert [line.get_label() for line in acc][:4] == ["wrist_right.x", "wrist_right.y", "wrist_right.z", "chest.x"]
+    assert len({line.get_color() for line in acc[:3]}) == 1  # colour marks the placement ...
+    assert acc[0].get_color() != acc[3].get_color()
+    assert [line.get_linestyle() for line in acc[:3]] == ["-", "--", ":"]  # ... line style the axis
+
+    assert _titles(viz.plot_session(dataset, 0, subplots="placement", duration=60)) == ["wrist_right", "chest"]
+    assert len(viz.plot_session(dataset, 0, subplots="channel", duration=60).axes) == len(dataset.channels) + 1
+    assert len(viz.plot_session(dataset, 0, subplots=None, duration=60).axes) == 2
+    chest = viz.plot_session(dataset, 0, channels=["chest.acc.x", "chest.acc.y"], subplots=None, duration=60)
+    assert _titles(chest) == ["chest.acc"]  # what every line shares goes in the title
+    with pytest.raises(ValueError, match="subplots"):
+        viz.plot_session(dataset, 0, subplots="site")  # type: ignore[arg-type]
 
 
 def test_window_and_feature_plots(dataset):
@@ -52,6 +79,9 @@ def test_result_plots(windows):
     viz.plot_per_class(a)
     viz.plot_per_class(a.report.pooled, "recall")
     viz.plot_folds(a)
+    ax = viz.plot_subjects(a)
+    assert len(ax.get_xticklabels()) == len(set(windows.subjects.tolist()))
+    viz.plot_subjects({"small": a, "large": b}, "log_loss")
     viz.plot_comparison({"small": a, "large": b})
     viz.plot_class_delta(a, b, labels=("small", "large"))
     assert hd.viz is viz

@@ -19,6 +19,7 @@ from har_datasets.datasets.catalogue import (  # noqa: F401
     opportunity,
     pamap2,
     realdisp,
+    sphere_challenge,
     uci_har,
     usc_had,
     vtt_coniot,

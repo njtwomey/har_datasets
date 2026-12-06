@@ -47,9 +47,10 @@ type _Entry = HARDataset | Windows | Features
 def _nbytes(value: _Entry) -> int:
     """Memory held by a cached result (its arrays)."""
     if isinstance(value, HARDataset):
-        return sum(s.data.nbytes + s.labels.nbytes for s in value.sessions)
+        return sum(s.data.nbytes + s.labels.nbytes + sum(t.nbytes for t in s.tasks.values()) for s in value.sessions)
     if isinstance(value, Windows):
-        return int(value.X.nbytes + sum(v.X.nbytes for v in value.views.values()) + value.y.nbytes)
+        views = sum(v.X.nbytes for v in value.views.values())
+        return int(value.X.nbytes + views + value.y.nbytes + sum(t.y.nbytes for t in value.tasks.values()))
     return int(value[0].nbytes)
 
 

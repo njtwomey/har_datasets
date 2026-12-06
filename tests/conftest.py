@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
@@ -57,6 +59,25 @@ class SyntheticBuilder(DatasetBuilder):
                 )
 
 
+#: SyntheticBuilder's dataset with a second task, the room of each 20 s segment (walking, sitting, unlabelled,
+#: running, sitting): the activity's unlabelled stretch has a room, and the running stretch has none
+TASKS_INFO = SYNTH_INFO.model_copy(
+    update={"name": "synthetic_tasks", "tasks": {"location": {"h": "hall", "l": "lounge", "k": "kitchen", "-": None}}}
+)
+ROOMS = ["h", "l", "l", "-", "k"]
+
+
+class MultiTaskBuilder(SyntheticBuilder):
+    """The synthetic sessions with a ``location`` task next to the activity."""
+
+    info = TASKS_INFO
+
+    def generate_sessions(self, root):
+        n = int(20 * self.info.fs)
+        for raw in super().generate_sessions(root):
+            yield replace(raw, tasks={"location": np.repeat(ROOMS, n)})
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _register_synthetic():
     _REGISTRY["synthetic"] = SyntheticBuilder
@@ -88,3 +109,9 @@ def dataset(home):
 @pytest.fixture
 def windows(dataset):
     return dataset.window(2.0, 1.0)
+
+
+@pytest.fixture
+def multitask(home):
+    """A dataset with two tasks: the activity (the target) and the room (``location``)."""
+    return MultiTaskBuilder(home=home).prepare()
