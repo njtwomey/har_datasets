@@ -78,7 +78,7 @@ class Step(BaseModel):
         """
         data: dict[str, Any] = handler(self)
         for name in self.OMIT_DEFAULT:
-            if getattr(self, name) == type(self).model_fields[name].default:
+            if getattr(self, name) == type(self).model_fields[name].get_default(call_default_factory=True):
                 data.pop(name, None)
         if info.mode_is_json():
             data = json_floats(data)

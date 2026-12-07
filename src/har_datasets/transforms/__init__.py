@@ -4,6 +4,7 @@
 * :mod:`~har_datasets.transforms.filters`: Butterworth filtering, gravity separation
 * :mod:`~har_datasets.transforms.derived`: magnitude and jerk channels
 * :mod:`~har_datasets.transforms.windowing`: fixed-length and multi-scale (ticker) segmentation
+* :mod:`~har_datasets.transforms.taper`: window functions (Hann, Hamming, ...) applied to windows
 * :mod:`~har_datasets.transforms.orientation`: orientation-free signals; rotating and aligning devices
 * :mod:`~har_datasets.transforms.harmonise`: align several datasets for cross-dataset work
 """
@@ -15,6 +16,7 @@ from har_datasets.transforms.harmonise import harmonise
 from har_datasets.transforms.normalise import normalise
 from har_datasets.transforms.orientation import Alignment, add_tilt, align, rotate, vertical_horizontal
 from har_datasets.transforms.resample import resample
+from har_datasets.transforms.taper import taper, taper_weights
 from har_datasets.transforms.windowing import Scale, make_multiscale_windows, make_windows
 
 __all__ = [
@@ -38,6 +40,8 @@ __all__ = [
     "resample",
     "rotate",
     "separate_gravity",
+    "taper",
+    "taper_weights",
     "trim",
     "vertical_horizontal",
 ]

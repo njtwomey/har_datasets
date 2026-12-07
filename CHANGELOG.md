@@ -6,6 +6,57 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Nonlinear and shape features**, from heart-rate, EEG and vibration analysis but written for any signal, as six
+  extractor families with one preset each:
+  - `waveform`: crest, impulse, shape and clearance factors, L-moments and Teager-Kaiser energy;
+  - `poincare`: Poincaré plots at several lags (SD1, SD2, their ratio, and Guzik's and Porta's indices);
+  - `entropy`: sample, approximate, fuzzy, multiscale, dispersion and SVD entropy, and statistical complexity;
+  - `fluctuation`: DFA α1 and α2, and the Hurst exponent;
+  - `symbolic`: Porta's symbolic patterns, Lempel-Ziv complexity and fragmentation;
+  - `recurrence`: recurrence quantification at a fixed recurrence rate.
+
+  A `nonlinear` preset combines them with `complexity`. Notebook 13 shows what they see and what they add to
+  `hand_crafted`.
+- `complexity.ordinal_distribution`: the shares of the ordinal patterns behind permutation entropy.
+- `viz.plot_parallel`: parallel coordinates of the features that best separate the classes (each class's median and
+  middle half, on every feature's rank scale), and `viz.separating_features`, which chooses them by ANOVA F without
+  near-copies. Notebook 14 draws one for every feature set of a dataset.
+- **Your own networks and training** in `TorchClassifier`: `network=` is a built-in name, an `nn.Module` class, a
+  function returning one, or an import path (with `network_params`); `module=` any `LightningModule` class, such
+  as a subclass of `HARClassifierModule` overriding `loss` or `training_step` (with `module_params`); and
+  `trainer_params` for Lightning's `Trainer` (callbacks may be given as classes). Fitted classifiers keep
+  `history_`, `best_epoch_` and `epochs_trained_`. `fit_module` is the base trainer behind it: any
+  `LightningModule` on a `HARDataModule` or `DataLoader`, with early stopping and the best weights kept in memory.
+  Notebook 16 goes through it.
+- **Functions and classes as parameters** of a `Component`: written as `{"ref": "pkg.module:Name"}` and imported
+  back when built, with the source code in cache keys (for a class whose source Python cannot find, such as one
+  defined in a notebook, the code of its methods). Lambdas and definitions inside functions are refused with an
+  explanation.
+- `Apply` takes a function, a class (built with `init_params`, then called, or its `method` called, with `params`)
+  or a `functools.partial`, given as itself or as an import path; it is stored as the path.
+- **A universal background model**: `UBMFeatures` fits a Gaussian mixture (`covariance_type` diagonal, full, tied
+  or spherical) without labels to a feature set's view of windows, best on a pool, and gives each window its
+  Baum-Welch statistics, its MAP-adapted supervector, its posteriors or its per-component log-likelihoods (one or
+  several `output`s). It is fitted on a random sample of `max_frames` windows (`None`: all), spread evenly over
+  groups with `fit(X, groups=...)`. `UBMFeatures.specialise` adapts the UBM to a narrower population (one body site,
+  say) by MAP-EM without labels (`n_iter` steps, one by default). `MAPClassifier` registers every class to it the
+  same way (means and weights) and scores windows by the expected log-likelihood ratio. Notebook 15 builds a UBM
+  from the accelerometers of every body site in every dataset, chooses it on a fixed split, adapts it to each site
+  and evaluates its uses.
+- **Tapers**: `har_datasets.transforms.taper` and `taper_weights` (Hann, Hamming, Blackman, Tukey, ... with the
+  windows' power kept), the `Taper` pipeline step, and a `taper` argument for `CepstralFeatures` (as
+  `SpectralFeatures` has; both accept `(name, parameter)` windows such as `("tukey", 0.25)`).
+
+### Changed
+
+- **Breaking**: `TorchClassifier` and `HARClassifierModule` take `network` and `network_params` instead of `arch`
+  and `width` (`TorchClassifier(arch="resnet", width=32)` is now `TorchClassifier("resnet",
+  network_params={"width": 32})`); `HARClassifierModule.loss_fn` is replaced by the overridable `loss` method.
+  Training metrics are logged as epoch means.
+- `ConvAutoencoderFeatures` trains through `fit_module` and accepts `trainer_params`.
+
 ## [0.2.0] - 2026-12-06
 
 Version 0.2.0 is a rewrite. The lazy computation graph of the earlier library is replaced by an eager, immutable

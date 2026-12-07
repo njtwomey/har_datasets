@@ -118,7 +118,7 @@ load(name) ─► HARDataset ─► Step ─► Step ─► ... ─► Window �
 | scaling | `Normalise` (z-score / robust / min-max, per session or per subject) |
 | derived signals | `SeparateGravity`, `AddMagnitude`, `AddJerk`, `VerticalHorizontal` (gravity-aligned), `AddTilt` |
 | orientation | `Rotate`, `RandomRotation`, `Align` (every sensor of a device turned together; see below) |
-| anything else | `Apply(function="my_pkg.module:fn", params={...})`, which calls any importable `fn(ds, **params)` |
+| anything else | `Apply(function=fn, params={...})`: any importable function `fn(ds, **params)`, or a class (`Apply(function=MyStep, init_params={...})` calls `MyStep(**init_params)(ds, **params)`), given as itself or as `"my_pkg.module:fn"` |
 
 **Channel names.** Every channel is `<placement>.<modality>.<axis>` (`wrist_right.acc.x`). Steps either keep the
 names and change the values (resampling, filters, `Normalise`, `Clip`), keep or drop channels, add axes
@@ -179,7 +179,10 @@ from the nearest sample), splits sessions at long ones and warns when it drops a
 **Your own steps.** Steps live in `har_datasets.flows.steps`, one module per family. To use a step of your own in
 flow JSON, subclass `Step`, give it a `kind: Literal["my_kind"] = "my_kind"` field and decorate it with
 `@register_step`; an unknown kind is refused with the list of registered ones. `Apply` wraps a plain function
-instead (its cache key includes the function's source).
+or class instead. Give it the function or class itself (or a `functools.partial` of one): it is stored as its
+import path, so the flow still writes to JSON and loads back, and its cache key includes the source code. A
+lambda, or a function defined inside another, has no import path and is refused with a message saying so; define it
+at the top level of a module or notebook.
 
 **Branching** (the flow-level analogue of a feature union) is a `Union` step. Each branch runs on the same
 input and their channels are concatenated:
@@ -370,14 +373,28 @@ Every extractor maps `(n, channels, time)` to a 2D matrix with readable names
 | `emd` | empirical mode decomposition: per-IMF energy share, mean frequency and spread |
 | `autoregressive` | AR coefficients (Burg / Yule-Walker), reflection coefficients, autocorrelation features |
 | `complexity` | Hjorth activity/mobility/complexity, permutation entropy, Katz/Petrosian/Higuchi fractal dimension |
+| `waveform` | crest, impulse, shape and clearance factors (vibration analysis), L-moments (scale, skewness, kurtosis), Teager-Kaiser energy |
+| `poincare` | Poincaré plots at several lags (heart-rate variability): SD1, SD2, SD1/SD2, Guzik's and Porta's asymmetry indices |
+| `entropy` | sample, approximate, fuzzy, multiscale, dispersion and SVD entropy; Jensen-Shannon statistical complexity |
+| `fluctuation` | detrended fluctuation analysis (short- and long-range α), Hurst exponent (rescaled range) |
+| `symbolic` | Porta's symbolic patterns (0V, 1V, 2LV, 2UV), Lempel-Ziv complexity, fragmentation (short segments, alternation) |
+| `recurrence` | recurrence quantification at a fixed recurrence rate: determinism, laminarity, line lengths and their entropy, trapping time |
 | `correlation` | cross-channel correlation (all pairs or within sensor) |
 | `ecdf`, `raw` | ECDF representation, flattened raw signal |
 
-Presets: `hand_crafted` (fast, strong default), `comprehensive` (everything except EMD, without repeated
-columns), and one per family. Use them with `make_features(name, fs)`, or compose extractors directly.
+Presets: `hand_crafted` (fast, strong default), `comprehensive` (the classic families except EMD, without
+repeated columns), `nonlinear` (`complexity` and the six families after it in the table: the measures of
+heart-rate, EEG and vibration analysis, for any signal; `notebooks/13_nonlinear_features.ipynb`), and
+one per family. Entropy and recurrence compare every pair of samples in a window, so `nonlinear` costs far more
+than `hand_crafted`. Use them with `make_features(name, fs)`, or compose extractors directly.
 Extractors that measure time or frequency need `fs`; `make_features` and `FeatureSet.build` pass the windows'
 rate. Filter-bank bands start where the window can resolve them (2 / duration: 0.78 Hz for 2.56 s windows);
 measure lower bands on whole sessions with `Bandpass(..., into=...)`. Feature matrices are float32.
+
+**Tapers.** `spectral` and `cepstral` features taper every window before the Fourier transform, Hann by default
+(`taper=` any `scipy.signal.get_window` name: `"hamming"`, `"blackman"`, `("tukey", 0.25)`, or `"boxcar"` for none).
+To taper windows before anything else, put `Taper("hann")` first in a pipeline (`make_pipeline(Taper("hann"),
+WaveletFeatures(fs=50))`, still computed once and cached), or call `har_datasets.transforms.taper` on an array.
 
 Features are computed in parallel batches (`compute_features(..., n_jobs=None)`: every core, or one inside a
 joblib worker, so nothing is oversubscribed). Results never depend on `n_jobs`, and execution settings are not
@@ -409,7 +426,25 @@ c = hd.fit_evaluate(windows, LogisticRegression(), features=sc.with_columns(*com
 * **Pre-training on more data:** `hd.fit_features(windows, extractor, folds, pretrain=P)` fits fold *k*'s
   extractor, without labels, on other windows in the same layout, minus fold *k*'s test subjects. Typically `P`
   is a pool of many datasets, unlabelled windows included (see [Pooling datasets](#pooling-datasets)).
-* `notebooks/06_learned_features.ipynb` walks through both extractors on `uci_har`;
+* **A universal background model.** `UBMFeatures(features, n_components=64, fs=...)` fits a Gaussian mixture
+  (diagonal, full, tied or spherical covariances) by EM, without labels, to a feature set's view of many windows:
+  a profile of movement, best fitted on a pool. Each window becomes its statistics against it (the components'
+  occupancies, which are its posteriors, and first-order statistics), its MAP-adapted supervector, its posteriors or
+  its per-component log-likelihoods (`output=`, one or several). `MAPClassifier` registers each class to the UBM by
+  one MAP step (the speaker-verification recipe) and scores windows against every class.
+  `ubm.specialise(windows)` makes a narrower background model the same way, without labels: for one body site,
+  or one dataset's people. The UBM is fitted on a random sample of `max_frames` windows (`None` for all of them);
+  `fit(X, groups=site)` spreads the sample evenly over sites or datasets. See
+  `notebooks/15_universal_background_model.ipynb`: on mHealth, a logistic regression on the windows' per-component
+  log-likelihoods under a UBM of every site's accelerometers comes within 0.01 macro F1 of a random forest.
+
+  ```python
+  ubm = UBMFeatures("hand_crafted", n_components=64, fs=25).fit(pool_windows)   # every site, every dataset
+  wrist = ubm.specialise(wrist_windows)                                         # the profile at the wrist
+  hd.fit_evaluate(target, MAPClassifier(64), features=wrist.transform(target.X), strategy=folds)
+  ```
+
+* `notebooks/06_learned_features.ipynb` walks through sparse coding and the autoencoder on `uci_har`;
   `notebooks/09_pooled_data.ipynb` pre-trains them on a pool. For `mhealth` that does not help, probably
   because wrist orientation differs between datasets.
 
@@ -468,19 +503,44 @@ spec.model_dump_json()                                    # ...to JSON: {"class"
 build_model(spec, fs=50)                                  # ...and back; fs / channel_names / random_state injected
 ```
 
+A parameter that is a function or class (a network, a kernel, a callback) is written as `{"ref": "my_pkg.nets:Net"}`
+and imported back when the component is built; one without an import path (a lambda, or a definition inside a
+function) cannot be described, and is refused with a message saying so.
+
 `har_datasets.models.BASELINES` holds a few labelled reference specs (`rf_hand_crafted`, `logreg_ecdf`,
 `fcn`, ...). They are only examples; nothing requires using them.
 
 ### Deep learning
 
+A network is a scikit-learn classifier, `TorchClassifier`, with PyTorch Lightning inside, so it goes through
+`fit_evaluate`, the model cache, `Component` descriptions and `hd.compare` like any model. Early stopping uses a
+validation split of the training subjects, and the best epoch's weights are kept.
+
 ```python
-from har_datasets.models.deep import TorchClassifier, HARDataModule, HARClassifierModule
-clf = TorchClassifier(arch="resnet", epochs=40)        # scikit-learn API, Lightning inside
+from har_datasets.models.deep import TorchClassifier, HARClassifierModule, HARDataModule, fit_module
+
+clf = TorchClassifier("resnet", network_params={"width": 32}, epochs=40)   # built in: fcn, resnet, deepconvlstm
 hd.fit_evaluate(windows, model=clf, strategy="loso")
+
+TorchClassifier(MyNet, network_params={"hidden": 64})          # your nn.Module class (or a function, or an import path)
+TorchClassifier("resnet", module=FocalLoss, module_params={"gamma": 2.0})       # your LightningModule
+TorchClassifier("fcn", trainer_params={"gradient_clip_val": 1.0, "callbacks": [MyCallback]})  # Trainer settings
 ```
 
-`HARDataModule` and `HARClassifierModule` can also be used directly with a `lightning.Trainer`
-(see `examples/deep_learning.py`). Early stopping uses a validation split taken from the training subjects.
+* **Your network**: any `nn.Module` mapping `(batch, channels, time)` windows to logits. It gets whichever of
+  `n_channels`, `n_classes` and `n_timesteps` its constructor asks for, plus `network_params`.
+* **Your training**: `module=` a `LightningModule` class, typically a subclass of `HARClassifierModule` (override
+  `loss`, `training_step` or `configure_optimizers`; its own arguments come through `module_params`).
+* **Your Trainer settings**: `trainer_params` go to `lightning.Trainer`. Give callbacks as classes to keep the
+  classifier describable (and its fitted folds cacheable); what they log is in `history_`.
+* After fitting: `history_` (one row per epoch), `best_epoch_`, `epochs_trained_`, `module_`.
+* **The base trainer**: `fit_module(module, data, epochs=..., patience=...)` trains *any* `LightningModule` on a
+  `HARDataModule` (windows standardised on the training split, augmentation, a validation split by subject) or a
+  `DataLoader`, quietly, keeping the best epoch's weights in memory, and returns the history.
+
+Classes and functions given as parameters are written as their import paths when the classifier is described, so a
+network defined at the top level of a notebook works, cache included (the key follows its source code).
+`notebooks/16_neural_networks.ipynb` goes through all of it; `examples/deep_learning.py` is a script version.
 
 ### Sequence models
 
@@ -626,6 +686,7 @@ viz.plot_session(ds, subplots="modality")            # or one per modality / pla
 viz.plot_class_durations(ds)                         # labelled time per activity
 viz.plot_window(w, index=500)                        # every time scale of a multi-scale row, one time axis
 viz.plot_embedding(F, w.y, classes=w.classes)        # PCA / t-SNE of features, one panel per activity
+viz.plot_parallel(F, names, w.y, classes=w.classes)  # the 10 features that best separate the classes, class bands
 viz.plot_confusion(result)                           # row-normalised contingency table
 viz.plot_reliability(result)                         # calibration, with windows per confidence bin
 viz.plot_per_class(result, "f1")                     # mean ± sd over folds, best first

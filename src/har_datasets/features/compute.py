@@ -37,12 +37,13 @@ from sklearn.pipeline import FeatureUnion, Pipeline
 from threadpoolctl import threadpool_limits  # type: ignore[import-untyped]
 
 from har_datasets.core.cache import Cache
-from har_datasets.core.component import Component, import_target
+from har_datasets.core.component import REF, Component, import_target, is_reference, source_hash
 from har_datasets.core.fingerprint import derive
 from har_datasets.core.types import Float32Array
 from har_datasets.core.windows import Windows
 from har_datasets.features.base import WindowFeatures, workers
 from har_datasets.features.spec import FeatureSet, preset
+from har_datasets.features.taper import Taper
 from har_datasets.logging import logger, timed
 
 type Features = tuple[Float32Array, list[str]]
@@ -155,7 +156,7 @@ feature_memory = FeatureMemory()
 
 def is_stateless(transformer: object) -> bool:
     """True for this package's extractors and unions / pipelines made only of them."""
-    if isinstance(transformer, WindowFeatures):
+    if isinstance(transformer, WindowFeatures | Taper):
         return True
     if isinstance(transformer, FeatureUnion):
         return all(is_stateless(t) for _, t in transformer.transformer_list if t not in ("drop", "passthrough"))
@@ -215,10 +216,17 @@ def compute_features(
     return F, names
 
 
+#: the parameter a cache key adds for a class defined in a notebook or script (``__main__``): its source code's hash
+CODE = "__code__"
+
+
 def key_spec(spec: FeatureSet | Component) -> FeatureSet | Component:
     """``spec`` as it enters cache keys: without its extractors' execution parameters (see ``execution_params``).
 
-    A :class:`FeatureSet` leaves them out itself when fingerprinted; a component is rewritten, nested ones too.
+    A :class:`FeatureSet` leaves them out itself when fingerprinted; a component is rewritten, nested ones too. Code
+    that can change without its import path changing is identified by its source too: every function or class
+    given as a parameter (``{"ref": ...}`` gains a ``"code"`` hash), and every class defined in a notebook or script
+    (``__main__``, which gains a ``"__code__"`` parameter). Editing either gives new keys.
     """
     if isinstance(spec, FeatureSet):
         return spec
@@ -231,14 +239,26 @@ def _without_execution_params(target: str, params: Mapping[str, object]) -> dict
     except (ImportError, AttributeError, ValueError, TypeError):
         cls = None
     dropped: frozenset[str] = getattr(cls, "execution_params", frozenset()) if isinstance(cls, type) else frozenset()
-    return {k: _strip_nested(v) for k, v in params.items() if k not in dropped}
+    out = {k: _strip_nested(v) for k, v in params.items() if k not in dropped}
+    if cls is not None and target.startswith("__main__"):
+        out[CODE] = source_hash(cls)
+    return out
 
 
 def _strip_nested(value: object) -> object:
-    """Nested component specs (``{"class": ..., "params": ...}``) without their execution parameters."""
+    """Nested component specs without their execution parameters, and references with their code's hash.
+
+    A nested component is ``{"class": ..., "params": ...}``; a reference (a function or class) is ``{"ref": ...}``.
+    """
     if isinstance(value, Mapping):
-        if isinstance(value.get("class"), str) and isinstance(value.get("params"), Mapping):
-            return {**value, "params": _without_execution_params(value["class"], value["params"])}
+        if is_reference(value):
+            try:
+                return {**value, "code": source_hash(import_target(str(value[REF])))}
+            except (ImportError, AttributeError, ValueError, TypeError):
+                return dict(value)
+        if isinstance(value.get("class"), str) and isinstance(value.get("params", {}), Mapping):
+            params = _without_execution_params(value["class"], value.get("params", {}))
+            return {**value, "params": params} if params or "params" in value else dict(value)
         return {k: _strip_nested(v) for k, v in value.items()}
     if isinstance(value, list | tuple):
         return [_strip_nested(v) for v in value]

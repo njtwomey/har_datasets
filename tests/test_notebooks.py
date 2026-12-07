@@ -39,6 +39,10 @@ BUDGET = {
     "10_alignment": 1800,
     "11_custom_modalities": 600,
     "12_several_tasks": 900,
+    "13_nonlinear_features": 1800,
+    "14_feature_sets_side_by_side": 1800,
+    "15_universal_background_model": 2700,
+    "16_neural_networks": 1800,
 }
 DEFAULT_BUDGET = 600
 

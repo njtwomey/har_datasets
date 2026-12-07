@@ -50,7 +50,7 @@ LOGREG = Component.of(
 
 
 def _deep(arch: str) -> Component:
-    return Component.of("har_datasets.models.deep.TorchClassifier", arch=arch, epochs=30).named(arch)
+    return Component.of("har_datasets.models.deep.TorchClassifier", network=arch, epochs=30).named(arch)
 
 
 #: label -> model spec

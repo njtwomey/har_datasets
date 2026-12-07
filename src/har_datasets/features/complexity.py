@@ -24,8 +24,8 @@ def hjorth(X: FloatArray) -> tuple[FloatArray, FloatArray, FloatArray]:
     return v0, mobility, np.where(v1 > _EPS, complexity, 0.0)
 
 
-def permutation_entropy(X: FloatArray, order: int = 3, delay: int = 1) -> FloatArray:
-    """Normalised permutation entropy (Bandt & Pompe, 2002) along the last axis.
+def ordinal_distribution(X: FloatArray, order: int = 3, delay: int = 1) -> FloatArray:
+    """How often each ordinal pattern of ``order`` samples, ``delay`` apart, occurs along the last axis (Bandt & Pompe).
 
     Args:
         X: Input ``(..., T)``.
@@ -33,7 +33,7 @@ def permutation_entropy(X: FloatArray, order: int = 3, delay: int = 1) -> FloatA
         delay: Embedding delay in samples.
 
     Returns:
-        Entropy in ``[0, 1]``.
+        Shares ``(..., order!)`` summing to one, patterns in the order of their Lehmer codes.
     """
     emb = sliding_window_view(X, (order - 1) * delay + 1, axis=-1)[..., ::delay]
     # each pattern by its Lehmer code: how many later samples are below each sample, in the factorial number system;
@@ -45,9 +45,30 @@ def permutation_entropy(X: FloatArray, order: int = 3, delay: int = 1) -> FloatA
     n_patterns = math.factorial(order)
     lead, length = codes.shape[:-1], codes.shape[-1]
     codes += (np.arange(int(np.prod(lead))) * n_patterns).reshape(*lead, 1)  # one run of codes per series
-    p = np.bincount(codes.ravel(), minlength=codes.size // length * n_patterns).reshape(*lead, n_patterns) / length
-    ent = -(p * np.log(np.where(p > 0, p, 1.0))).sum(axis=-1)
-    out: FloatArray = ent / np.log(n_patterns)
+    counts = np.bincount(codes.ravel(), minlength=codes.size // length * n_patterns).reshape(*lead, n_patterns)
+    p: FloatArray = counts / length
+    return p
+
+
+def permutation_entropy(X: FloatArray, order: int = 3, delay: int = 1) -> FloatArray:
+    """Normalised permutation entropy (Bandt & Pompe, 2002) along the last axis.
+
+    Args:
+        X: Input ``(..., T)``.
+        order: Embedding dimension.
+        delay: Embedding delay in samples.
+
+    Returns:
+        Entropy in ``[0, 1]``.
+    """
+    p = ordinal_distribution(X, order, delay)
+    out: FloatArray = shannon(p) / np.log(p.shape[-1])
+    return out
+
+
+def shannon(p: FloatArray) -> FloatArray:
+    """Shannon entropy (nats) of distributions along the last axis."""
+    out: FloatArray = -(p * np.log(np.where(p > 0, p, 1.0))).sum(axis=-1)
     return out
 
 
