@@ -63,8 +63,9 @@ pd.DataFrame(F_stats, columns=stats.get_feature_names_out()).iloc[:, :8]
 # ## Presets
 #
 # A preset is a named `FeatureSet`: a list of extractors whose outputs are put side by side. `hand_crafted`
-# is a fast, strong default. `comprehensive` has every family except the slow EMD and the `ecdf` and `raw`
-# representations. There is also one preset per family.
+# is a fast, strong default. `comprehensive` has the classic families, except the slow EMD and the `ecdf` and
+# `raw` representations. `nonlinear` has the measures of heart-rate, EEG and vibration analysis (notebook 13).
+# There is also one preset per family.
 
 # %%
 pd.DataFrame(

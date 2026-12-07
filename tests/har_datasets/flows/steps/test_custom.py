@@ -48,4 +48,59 @@ def test_apply_keys_follow_the_function_source(tmp_path, monkeypatch):
     sys.modules.pop("my_steps", None)
 
 
+class Scale:
+    """A class step: constructed with init_params, called with params."""
+
+    def __init__(self, factor: float = 2.0) -> None:
+        self.factor = factor
+
+    def __call__(self, ds: HARDataset, modality: str = "acc") -> HARDataset:
+        return double_acc(ds, self.factor) if modality == "acc" else ds
+
+    def transform(self, ds: HARDataset) -> HARDataset:
+        return double_acc(ds, -self.factor)
+
+
+def test_apply_takes_a_function_a_class_or_a_path(dataset):
+    import functools
+
+    i = dataset.channel_names.index("chest.acc.x")
+    x = dataset.sessions[0].data[:, i]
+    by_path = Apply(function=f"{__name__}:double_acc", params={"factor": 3.0})
+    by_function = Apply(function=double_acc, params={"factor": 3.0})
+    by_partial = Apply(function=functools.partial(double_acc, factor=3.0))
+    assert by_function == by_partial and by_function.function == f"{__name__}.double_acc"  # the import path
+    assert by_path.apply(dataset).fingerprint != by_function.apply(dataset).fingerprint  # another path, another key
+    by_class = Apply(function=Scale, init_params={"factor": 3.0})
+    assert by_class.function == f"{__name__}.Scale"
+    assert Apply.model_validate_json(by_class.model_dump_json()) == by_class
+    for step in (by_function, by_class, Apply(function=functools.partial(Scale, factor=3.0))):
+        np.testing.assert_allclose(step.apply(dataset).sessions[0].data[:, i], 3 * x, rtol=1e-6)
+    method = Apply(function=Scale, init_params={"factor": 3.0}, method="transform")
+    np.testing.assert_allclose(method.apply(dataset).sessions[0].data[:, i], -3 * x, rtol=1e-6)
+    assert (
+        Apply(function=Scale, params={"modality": "gyro"}).apply(dataset).fingerprint
+        != by_class.apply(dataset).fingerprint
+    )
+
+
+def test_apply_refuses_what_has_no_import_path(dataset):
+    import functools
+
+    import pytest
+
+    with pytest.raises(TypeError, match="lambda"):
+        Apply(function=lambda ds: ds)
+
+    def local(ds: HARDataset) -> HARDataset:
+        return ds
+
+    with pytest.raises(TypeError, match="inside a function"):
+        Apply(function=local)
+    with pytest.raises(TypeError, match="keyword arguments only"):
+        Apply(function=functools.partial(double_acc, dataset))
+    with pytest.raises(TypeError, match="init_params and method are for classes"):
+        Apply(function=double_acc, init_params={"factor": 2.0}).apply(dataset)
+
+
 # ---------------------------------------------------------------- golden keys

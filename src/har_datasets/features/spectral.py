@@ -7,10 +7,10 @@ from collections.abc import Callable, Sequence
 from functools import cached_property
 
 import numpy as np
-from scipy.signal import get_window
 
 from har_datasets.core.types import FloatArray
 from har_datasets.features.base import PerChannelFeatures
+from har_datasets.transforms.taper import TaperName, taper_weights
 
 _EPS = 1e-12
 
@@ -22,9 +22,9 @@ class _Spectrum:
     doubled, as in :func:`scipy.signal.periodogram`; the spectrum then sums to the signal's power.
     """
 
-    def __init__(self, X: FloatArray, fs: float, taper: str) -> None:
+    def __init__(self, X: FloatArray, fs: float, taper: TaperName) -> None:
         n = X.shape[2]
-        w = get_window(taper, n) if taper != "boxcar" else np.ones(n)
+        w = taper_weights(taper, n, normalise=False)
         centred = (X - X.mean(axis=2, keepdims=True)) * w
         power = np.abs(np.fft.rfft(centred, axis=2)) ** 2
         power[..., 1 : (n + 1) // 2] *= 2.0  # interior bins: not DC, nor the Nyquist bin of an even length
@@ -83,7 +83,9 @@ class SpectralFeatures(PerChannelFeatures):
         bands: Band edges in Hz, e.g. ``[0.3, 1, 3, 8, 20]`` gives four bands. If ``None``, ``n_bands``
             log-spaced bands spanning the spectrum are used.
         n_bands: Number of automatic bands when ``bands`` is ``None``; ``0`` disables band energies.
-        taper: Window function applied before the FFT (any :func:`scipy.signal.get_window` name).
+        taper: Window function applied before the FFT (see :mod:`har_datasets.transforms.taper`): a
+            :func:`scipy.signal.get_window` name such as ``"hann"``, ``"hamming"`` or ``"boxcar"`` (none), or
+            ``(name, parameter)``.
         channel_names: Optional channel names used in :meth:`get_feature_names_out`.
     """
 
@@ -94,7 +96,7 @@ class SpectralFeatures(PerChannelFeatures):
         statistics: Sequence[str] | None = None,
         bands: Sequence[float] | None = None,
         n_bands: int = 6,
-        taper: str = "hann",
+        taper: TaperName = "hann",
         channel_names: Sequence[str] | None = None,
     ) -> None:
         self.fs = fs

@@ -1,9 +1,16 @@
-"""PyTorch architectures for windowed sensor data. All take ``(batch, channels, time)`` input."""
+"""PyTorch architectures for windowed sensor data, and :func:`build_network`, which builds yours too.
+
+All take ``(batch, channels, time)`` input and return class logits.
+"""
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 from torch import Tensor, nn
+
+from har_datasets.core.component import Target, call_with_context, import_target
 
 
 def _conv_bn_relu(c_in: int, c_out: int, kernel: int) -> nn.Sequential:
@@ -107,3 +114,55 @@ class DeepConvLSTM(nn.Module):
 
 #: architecture name -> module class
 ARCHITECTURES: dict[str, type[nn.Module]] = {"fcn": FCN, "resnet": ResNet1D, "deepconvlstm": DeepConvLSTM}
+
+
+def build_network(
+    network: str | Target | nn.Module,
+    *,
+    n_channels: int,
+    n_classes: int,
+    n_timesteps: int | None = None,
+    **params: Any,  # noqa: ANN401 - the network's own arguments
+) -> nn.Module:
+    """Build a network: one of :data:`ARCHITECTURES`, or your own.
+
+    Args:
+        network: A name in :data:`ARCHITECTURES`; a ``torch.nn.Module`` class, or a function returning a module; the
+            import path of either (``"my_project.nets:TinyCNN"``); or a built module (returned as it is).
+        n_channels: Input channels, passed if the class or function has an argument of that name.
+        n_classes: Output classes, likewise.
+        n_timesteps: Window length in samples, likewise (None: not passed).
+        **params: The network's own arguments (``width=64``).
+
+    Returns:
+        The network: a module mapping ``(batch, channels, time)`` to ``(batch, n_classes)`` logits.
+
+    Raises:
+        KeyError: For a name that is neither an architecture nor an import path.
+        TypeError: If the result is not a ``torch.nn.Module``, or a built module is given ``params``.
+
+    Example:
+        >>> build_network("fcn", n_channels=3, n_classes=4, width=8)(torch.zeros(2, 3, 50)).shape
+        torch.Size([2, 4])
+    """
+    if isinstance(network, nn.Module):
+        if params:
+            raise TypeError("network_params are for a network class or function: this network is already built")
+        return network
+    if isinstance(network, str):
+        if network in ARCHITECTURES:
+            target: Target = ARCHITECTURES[network]
+        elif "." in network or ":" in network:
+            target = import_target(network)
+        else:
+            raise KeyError(
+                f"Unknown network {network!r}: a name in {sorted(ARCHITECTURES)}, a torch.nn.Module class or function, "
+                "or the import path of one (such as 'my_project.nets:TinyCNN')"
+            )
+    else:
+        target = network
+    context = {"n_channels": n_channels, "n_classes": n_classes, "n_timesteps": n_timesteps}
+    net = call_with_context(target, params, context)
+    if not isinstance(net, nn.Module):
+        raise TypeError(f"The network built a {type(net).__name__}, not a torch.nn.Module")
+    return net

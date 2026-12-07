@@ -48,7 +48,11 @@ def test_feature_set_roundtrip_and_presets(sines):
         Extractor(kind="nope").build(fs=FS)
 
 
-@pytest.mark.parametrize("kind", ["temporal", "peaks", "spectral", "filterbank", "cepstral", "emd", "autocorrelation"])
+@pytest.mark.parametrize(
+    "kind",
+    ["temporal", "peaks", "spectral", "filterbank", "cepstral", "emd", "autocorrelation", "poincare", "recurrence",
+     "waveform"],
+)  # fmt: skip
 def test_extractors_that_measure_time_need_the_sampling_rate(kind):
     with pytest.raises(ValueError, match="sampling rate"):
         Extractor(kind=kind).build()
@@ -73,7 +77,7 @@ def _heterogeneous(seed: int = 0) -> np.ndarray:
     return walk + noise + rng.uniform(-10, 10, (n, 6, 1))
 
 
-@pytest.mark.parametrize("preset", ["hand_crafted", "comprehensive"])
+@pytest.mark.parametrize("preset", ["hand_crafted", "comprehensive", "nonlinear"])
 def test_presets_leave_out_repeated_columns(preset):
     X = _heterogeneous()
     union = make_features(preset, fs=FS, channel_names=NAMES).fit(X)

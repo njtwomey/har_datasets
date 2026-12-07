@@ -13,7 +13,7 @@ feature set can live in an experiment config, be logged with results and be rebu
     )
     union = spec.build(fs=50, channel_names=windows.channel_names)  # an sklearn FeatureUnion
 
-Named, ready-made sets are in :data:`PRESETS` (``hand_crafted``, ``comprehensive``, one per family);
+Named, ready-made sets are in :data:`PRESETS` (``hand_crafted``, ``comprehensive``, ``nonlinear``, one per family);
 :func:`make_features` builds one.
 """
 
@@ -41,13 +41,19 @@ from har_datasets.features.complexity import COMPLEXITY_FEATURES, ComplexityFeat
 from har_datasets.features.correlation import CorrelationFeatures
 from har_datasets.features.ecdf import ECDFFeatures
 from har_datasets.features.emd import EMDFeatures
+from har_datasets.features.entropy import EntropyFeatures
 from har_datasets.features.filterbank import CepstralFeatures, FilterBankFeatures
+from har_datasets.features.fluctuation import FluctuationFeatures
 from har_datasets.features.norms import NormFeatures, SensorNormFeatures
 from har_datasets.features.peaks import PeakFeatures
+from har_datasets.features.poincare import PoincareFeatures
 from har_datasets.features.raw import Flatten
+from har_datasets.features.recurrence import RecurrenceFeatures
 from har_datasets.features.spectral import SpectralFeatures
 from har_datasets.features.statistical import StatisticalFeatures
+from har_datasets.features.symbolic import SymbolicFeatures
 from har_datasets.features.temporal import TEMPORAL_FEATURES, TemporalFeatures
+from har_datasets.features.waveform import WaveformFeatures
 from har_datasets.features.wavelets import WaveletFeatures
 
 #: extractor kind -> class. ``fs`` (required by extractors that measure time or frequency) and ``channel_names`` are
@@ -66,6 +72,12 @@ EXTRACTORS: dict[str, type[WindowFeatures]] = {
     "autoregressive": AutoregressiveFeatures,
     "autocorrelation": AutocorrelationFeatures,
     "complexity": ComplexityFeatures,
+    "waveform": WaveformFeatures,
+    "poincare": PoincareFeatures,
+    "entropy": EntropyFeatures,
+    "fluctuation": FluctuationFeatures,
+    "symbolic": SymbolicFeatures,
+    "recurrence": RecurrenceFeatures,
     "correlation": CorrelationFeatures,
     "ecdf": ECDFFeatures,
     "raw": Flatten,
@@ -158,7 +170,7 @@ def _set(*kinds: str) -> FeatureSet:
 PRESETS: dict[str, FeatureSet] = {
     # fast, strong default
     "hand_crafted": _set("statistical", "temporal", "spectral", "autoregressive", "autocorrelation", "correlation"),
-    # everything except the slow EMD
+    # the classic families, except the slow EMD
     "comprehensive": _set(
         "statistical",
         "temporal",
@@ -173,6 +185,8 @@ PRESETS: dict[str, FeatureSet] = {
         "complexity",
         "correlation",
     ),
+    # what heart-rate, EEG and vibration analysis add: shape, return maps, entropy, scaling, symbols, recurrence
+    "nonlinear": _set("complexity", "waveform", "poincare", "entropy", "fluctuation", "symbolic", "recurrence"),
     # one family each
     **{kind: FeatureSet(extractors=[Extractor(kind=kind)]) for kind in EXTRACTORS if kind != "sensor_norms"},
 }

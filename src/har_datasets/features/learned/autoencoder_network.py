@@ -6,8 +6,12 @@ when an autoencoder is trained or applied.
 
 from __future__ import annotations
 
+from typing import Any
+
+import lightning as L
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 
 class ConvAutoencoder(nn.Module):
@@ -43,3 +47,35 @@ class ConvAutoencoder(nn.Module):
         h = self.from_code(self.encode(x)).view(-1, self.width, self.steps)
         out: torch.Tensor = self.decoder(h)
         return out
+
+
+class AutoencoderModule(L.LightningModule):
+    """Train an autoencoder to reconstruct its input: mean squared error, AdamW and a one-cycle schedule.
+
+    Args:
+        net: The autoencoder.
+        lr: Peak learning rate.
+        weight_decay: AdamW weight decay.
+
+    Logs ``train_loss`` (the epoch's mean reconstruction error).
+    """
+
+    def __init__(self, net: nn.Module, lr: float = 3e-3, weight_decay: float = 1e-4) -> None:
+        super().__init__()
+        self.net = net
+        self.lr = lr
+        self.weight_decay = weight_decay
+
+    def training_step(self, batch: list[torch.Tensor], batch_idx: int) -> torch.Tensor:
+        """One optimisation step on a batch of windows."""
+        x = batch[0]
+        loss = F.mse_loss(self.net(x), x)
+        self.log("train_loss", loss, on_step=False, on_epoch=True, batch_size=len(x))
+        return loss
+
+    def configure_optimizers(self) -> Any:  # noqa: ANN401 - Lightning's return type is a loose union
+        """AdamW with a one-cycle schedule stepped per batch."""
+        opt = torch.optim.AdamW(self.parameters(), lr=self.lr, weight_decay=self.weight_decay)
+        steps = max(int(self.trainer.estimated_stepping_batches), 1)
+        sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=self.lr, total_steps=steps)
+        return {"optimizer": opt, "lr_scheduler": {"scheduler": sched, "interval": "step"}}

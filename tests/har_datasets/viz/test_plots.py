@@ -132,3 +132,41 @@ def test_timeline_and_comparison_plots(windows):
     viz.plot_differences(c)
     ax = viz.plot_critical_difference(c)
     assert any("CD =" in t.get_text() for t in ax.texts)
+
+
+def _separable(seed: int = 0) -> tuple[np.ndarray, list[str], np.ndarray]:
+    """Three classes; f0 separates them, f1 is a near-copy of f0, f2 separates less, f3 is noise, f4 is constant."""
+    rng = np.random.default_rng(seed)
+    y = np.repeat(["a", "b", "c"], 100)
+    level = np.repeat([0.0, 1.0, 2.0], 100)
+    f0 = level + 0.1 * rng.standard_normal(300)
+    F = np.stack([f0, f0 * 3 + 0.001 * rng.standard_normal(300), level + rng.standard_normal(300),
+                  rng.standard_normal(300), np.ones(300)], axis=1)  # fmt: skip
+    return F, [f"stats__ch__f{i}" for i in range(5)], y
+
+
+def test_separating_features_skip_near_copies_and_constants():
+    F, names, y = _separable()
+    best = viz.separating_features(F, names, y, top=3)
+    assert list(best.index) == ["stats__ch__f0", "stats__ch__f2", "stats__ch__f3"]
+    assert best.is_monotonic_decreasing
+    assert list(viz.separating_features(F, names, y, top=2, max_corr=1.0).index) == ["stats__ch__f0", "stats__ch__f1"]
+    assert viz.separating_features(F[:, [4]], names[4:], y).empty
+
+
+def test_parallel_plot():
+    F, names, y = _separable()
+    ax = viz.plot_parallel(F, names, y, top=3, classes=["c", "b", "a", "z"], heading="three")
+    assert [t.get_text() for t in ax.get_xticklabels()] == ["f0\nch", "f2\nch", "f3\nch"]
+    assert ax.get_title(loc="left") == "three"
+    assert [t.get_text() for t in ax.get_legend().get_texts()] == ["c (100)", "b (100)", "a (100)"]
+    medians = [line for line in ax.get_lines() if line.get_linewidth() == 2]
+    assert medians[0].get_ydata()[0] == pytest.approx(5 / 6, abs=0.02)  # class c: the top third of f0, median 5/6
+    mixed = viz.plot_parallel(F, ["stats__ch__f0", "other__ch__f1", *names[2:]], y, features=["stats__ch__f0",
+                              "other__ch__f1"], lines=0)  # fmt: skip
+    assert mixed.get_xticklabels()[1].get_text() == "f1\nch\n(other)"
+    pairs = viz.plot_parallel(F[:, :2], ["correlation__corr__a__b", "correlation__corr__a__c"], y, lines=0)
+    assert pairs.get_xticklabels()[0].get_text() == "corr\na\nb"
+    with pytest.raises(ValueError, match="No feature"):
+        viz.plot_parallel(F[:, [4]], names[4:], y)
+    plt.close("all")

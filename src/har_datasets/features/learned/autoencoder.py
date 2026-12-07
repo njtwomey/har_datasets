@@ -10,8 +10,8 @@ configured and described (in a feature spec or experiment record) without it.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import TYPE_CHECKING, Self
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Self
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -54,8 +54,10 @@ class ConvAutoencoderFeatures(TransformerMixin, BaseEstimator):  # type: ignore[
         batch_size: Mini-batch size.
         lr: Peak learning rate (AdamW, one-cycle schedule).
         weight_decay: AdamW weight decay.
-        device: Torch device for training (default: cuda, mps or cpu, whichever is available). The fitted
-            network is moved to the CPU, so it pickles and transforms anywhere.
+        device: Lightning accelerator for training (``"cpu"``, ``"mps"``, ``"cuda"``; default: cuda, mps or cpu,
+            whichever is available). The fitted network is moved to the CPU, so it pickles and transforms anywhere.
+        trainer_params: More ``lightning.Trainer`` arguments (``gradient_clip_val``, ``precision``, ...); training goes
+            through :func:`~har_datasets.models.deep.training.fit_module`, like every network in the library.
         random_state: Seed for initialisation and shuffling. Fitting does not change the global random state of
             torch, numpy or ``random``.
         fs: Unused; accepted for a uniform extractor interface.
@@ -77,6 +79,7 @@ class ConvAutoencoderFeatures(TransformerMixin, BaseEstimator):  # type: ignore[
         lr: float = 3e-3,
         weight_decay: float = 1e-4,
         device: str | None = None,
+        trainer_params: Mapping[str, Any] | None = None,
         random_state: int = 0,
         fs: float | None = None,
         channel_names: Sequence[str] | None = None,
@@ -88,6 +91,7 @@ class ConvAutoencoderFeatures(TransformerMixin, BaseEstimator):  # type: ignore[
         self.lr = lr
         self.weight_decay = weight_decay
         self.device = device
+        self.trainer_params = trainer_params
         self.random_state = random_state
         self.fs = fs
         self.channel_names = channel_names
@@ -125,7 +129,7 @@ class ConvAutoencoderFeatures(TransformerMixin, BaseEstimator):  # type: ignore[
             ImportError: Without PyTorch (the ``torch`` extra).
         """
         _require_torch()
-        from har_datasets.models.deep.estimator import seeded
+        from har_datasets.models.deep.training import seeded
 
         arr = check_windows(X)
         self.n_features_in_, self.n_timesteps_ = int(arr.shape[1]), int(arr.shape[2])
@@ -136,33 +140,20 @@ class ConvAutoencoderFeatures(TransformerMixin, BaseEstimator):  # type: ignore[
         return self
 
     def _train(self, data: torch.Tensor, shape: tuple[int, ...]) -> None:
-        import torch
-        from torch.nn import functional as F
+        from torch.utils.data import DataLoader, TensorDataset
 
-        from har_datasets.features.learned.autoencoder_network import ConvAutoencoder
-        from har_datasets.models.deep.estimator import default_accelerator
+        from har_datasets.features.learned.autoencoder_network import AutoencoderModule, ConvAutoencoder
+        from har_datasets.models.deep.training import fit_module
 
-        n = len(data)
-        generator = torch.Generator().manual_seed(self.random_state)
-        device = torch.device(self.device or default_accelerator())
-        net = ConvAutoencoder(shape[1], shape[2], self.width, self.code).to(device)
-        optimiser = torch.optim.AdamW(net.parameters(), lr=self.lr, weight_decay=self.weight_decay)
-        steps = self.epochs * -(-n // self.batch_size)
-        schedule = torch.optim.lr_scheduler.OneCycleLR(optimiser, max_lr=self.lr, total_steps=max(steps, 1))
-        self.loss_curve_: list[float] = []
-        net.train()
-        for epoch in range(self.epochs):
-            total = torch.zeros((), device=device)
-            for idx in torch.split(torch.randperm(n, generator=generator), self.batch_size):
-                batch = data[idx].to(device)
-                loss = F.mse_loss(net(batch), batch)
-                optimiser.zero_grad()
-                loss.backward()  # type: ignore[no-untyped-call]
-                optimiser.step()
-                schedule.step()
-                total += loss.detach() * len(idx)
-            self.loss_curve_.append(float(total) / n)
-            logger.debug("autoencoder epoch {}: reconstruction mse {:.4f}", epoch, self.loss_curve_[-1])
+        net = ConvAutoencoder(shape[1], shape[2], self.width, self.code)
+        module = AutoencoderModule(net, lr=self.lr, weight_decay=self.weight_decay)
+        loader = DataLoader(TensorDataset(data), batch_size=self.batch_size, shuffle=True)
+        fitted = fit_module(
+            module, loader, epochs=self.epochs, accelerator=self.device, trainer_params=self.trainer_params
+        )
+        self.loss_curve_: list[float] = [epoch["train_loss"] for epoch in fitted.history]
+        for epoch, loss in enumerate(self.loss_curve_):
+            logger.debug("autoencoder epoch {}: reconstruction mse {:.4f}", epoch, loss)
         self.net_ = net.cpu().eval()
 
     def _apply(self, X: ArrayLike, encode: bool) -> FloatArray:

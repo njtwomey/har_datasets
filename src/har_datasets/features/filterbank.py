@@ -10,10 +10,11 @@ from typing import Literal, Self
 
 import numpy as np
 from numpy.typing import ArrayLike
-from scipy.signal import butter, get_window, sosfiltfilt
+from scipy.signal import butter, sosfiltfilt
 
 from har_datasets.core.types import FloatArray
 from har_datasets.features.base import PerChannelFeatures
+from har_datasets.transforms.taper import TaperName, taper_weights
 
 
 def resolvable(duration: float) -> float:
@@ -226,6 +227,7 @@ class CepstralFeatures(PerChannelFeatures):
         n_coefficients: Number of DCT coefficients kept (including c0).
         scale: ``"linear"`` or ``"mel"`` spacing of the filters.
         fmin: Lowest filter edge in Hz.
+        taper: Window function applied before the FFT (see :mod:`har_datasets.transforms.taper`).
         channel_names: Optional channel names used in :meth:`get_feature_names_out`.
     """
 
@@ -237,6 +239,7 @@ class CepstralFeatures(PerChannelFeatures):
         n_coefficients: int = 8,
         scale: Literal["linear", "mel"] = "linear",
         fmin: float = 0.2,
+        taper: TaperName = "hann",
         channel_names: Sequence[str] | None = None,
     ) -> None:
         self.fs = fs
@@ -244,6 +247,7 @@ class CepstralFeatures(PerChannelFeatures):
         self.n_coefficients = n_coefficients
         self.scale = scale
         self.fmin = fmin
+        self.taper = taper
         self.channel_names = channel_names
 
     def _filterbank(self, freqs: FloatArray) -> FloatArray:
@@ -262,8 +266,8 @@ class CepstralFeatures(PerChannelFeatures):
 
     def _per_channel(self, X: FloatArray) -> FloatArray:
         n = X.shape[2]
-        taper = get_window("hann", n)
-        power = np.abs(np.fft.rfft((X - X.mean(axis=2, keepdims=True)) * taper, axis=2)) ** 2 / n
+        weights = taper_weights(self.taper, n, normalise=False)
+        power = np.abs(np.fft.rfft((X - X.mean(axis=2, keepdims=True)) * weights, axis=2)) ** 2 / n
         freqs = np.fft.rfftfreq(n, 1.0 / self.fs)
         # einsum with explicit matrices rather than BLAS / scipy.fft.dct, whose rounding depends on how many
         # rows are transformed together: a window's features must not depend on the other windows in the batch
